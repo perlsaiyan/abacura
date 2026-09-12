@@ -24,6 +24,23 @@ GMCP = b'\xc9'
 # additions belong in the `gmcp_packages` config key, not here.
 DEFAULT_PACKAGES = ["Char 1", "Char.Items 1", "Char.Skills 1", "Comm.Channel 1", "Room 1"]
 
+# Char.Items.List sends a whole location; Add/Remove/Update are deltas against it
+ITEM_LIST = "Char.Items.List"
+ITEM_DELTAS = {"Char.Items.Add", "Char.Items.Remove", "Char.Items.Update"}
+
+
+def item_identity(item: dict) -> tuple | None:
+    """What makes two item payloads the same item.
+
+    The GMCP spec uses `id`; MUDs that describe worn equipment instead key on
+    `slot`.  Items carrying neither (stacked inventory, say) have no identity -
+    two of them are legitimately two items.
+    """
+    for key in ("id", "slot"):
+        if key in item:
+            return (key, item[key])
+    return None
+
 
 @dataclass
 class GMCPMessage(AbacuraMessage):
@@ -53,6 +70,8 @@ class GMCPOption(TelnetOption):
         self.session = session
         self.packages = DEFAULT_PACKAGES if packages is None else list(packages)
         self.values: dict[str, Any] = {}
+        # merged view of Char.Items.*, keyed by location ("worn", "inv", "room")
+        self.items: dict[str, list[dict]] = {}
         self.initialized: bool = False
 
     def send(self, package: str, payload: Any = None) -> None:
@@ -79,6 +98,46 @@ class GMCPOption(TelnetOption):
             if package not in self.packages:
                 self.packages.append(package)
         self.send("Core.Supports.Add", packages)
+
+    def apply_item_delta(self, package: str, value: Any) -> str | None:
+        """Fold a Char.Items.* packet into the merged per-location item list.
+
+        Returns the location that changed, or None if the packet was unusable.
+        """
+        if not isinstance(value, dict):
+            return None
+
+        location = value.get("location", "")
+
+        if package == ITEM_LIST:
+            self.items[location] = list(value.get("items", []))
+            return location
+
+        item = value.get("item")
+        if not isinstance(item, dict):
+            return None
+
+        items = self.items.setdefault(location, [])
+        identity = item_identity(item)
+        index = None
+        if identity is not None:
+            index = next((i for i, existing in enumerate(items)
+                          if item_identity(existing) == identity), None)
+
+        if package == "Char.Items.Remove":
+            if index is not None:
+                items.pop(index)
+            elif item in items:
+                # no identity to match on, so drop one exact copy
+                items.remove(item)
+        else:
+            # Add, or Update for something we have not seen yet
+            if index is not None:
+                items[index] = item
+            else:
+                items.append(item)
+
+        return location
 
     def sb(self, sb) -> None:
         """IAC SB handler - decode one GMCP packet"""
@@ -115,3 +174,12 @@ class GMCPOption(TelnetOption):
         # then package-specific listeners
         msg.event_type = f"core.gmcp.{package}"
         self.session.dispatch(msg)
+
+        # Char.Items.* only makes sense merged, so publish the folded list too.
+        # Lowercase event name cannot collide with a GMCP package.
+        if package == ITEM_LIST or package in ITEM_DELTAS:
+            location = self.apply_item_delta(package, value)
+            if location is not None:
+                self.session.dispatch(GMCPMessage(
+                    event_type="core.gmcp.items", subtype=location,
+                    value=self.items.get(location, [])))
