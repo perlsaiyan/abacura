@@ -49,6 +49,7 @@ class LOKGMCPController(LOKPlugin):
 
     @event("core.gmcp.items", priority=1)
     def update_lok_items(self, message: GMCPMessage):
-        # core keeps the merged per-location lists; mirror the ones we model
+        # Core keeps every location it sees; we mirror only the ones Kallisti
+        # actually sends, so an unmodelled location stays in core_gmcp.items.
         if hasattr(self.gmcp.items, message.subtype):
             setattr(self.gmcp.items, message.subtype, message.value)

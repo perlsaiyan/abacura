@@ -111,10 +111,14 @@ class GMCPName:
 
 @dataclass(slots=True)
 class GMCPItems:
-    """Merged equipment/inventory, kept per location by the core option"""
+    """Merged equipment, kept per location by the core option.
+
+    Kallisti only sends location "worn" - its GMCP guide documents no other,
+    and none has appeared in live traffic.  Core keeps whatever locations
+    arrive in core_gmcp.items; adding one here is a one-line change if the
+    server ever grows inventory or room items.
+    """
     worn: list = field(default_factory=list)
-    inv: list = field(default_factory=list)
-    room: list = field(default_factory=list)
 
 
 @dataclass(slots=True)
