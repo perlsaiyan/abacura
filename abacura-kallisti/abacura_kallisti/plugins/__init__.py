@@ -14,6 +14,7 @@ from abacura_kallisti.atlas.room import ScannedRoom
 from abacura_kallisti.metrics.odometer import Odometer
 from abacura_kallisti.metrics import MudMetrics
 from abacura_kallisti.mud.msdp import TypedMSDP
+from abacura_kallisti.mud.gmcp import TypedGMCP
 from abacura_kallisti.atlas.location import LocationList
 from abacura_kallisti.mud.player import PlayerCharacter
 
@@ -38,6 +39,7 @@ class LOKPlugin(Plugin):
         super().__init__()
 
         self.msdp: TypedMSDP = self._context['msdp']
+        self.gmcp: TypedGMCP = self._context['gmcp']
         self.world: World = self._context['world']
         self.pc: PlayerCharacter = self._context['pc']
         self.locations: LocationList = self._context['locations']

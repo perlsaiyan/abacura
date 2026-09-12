@@ -57,6 +57,7 @@ class LegendsOfKallisti(LOKPlugin):
         # pass additional globals to the PythonExecutor Plugin
         _globals = {"world": self.world,
                     "msdp": self.msdp,
+                    "gmcp": self.gmcp,
                     "odometer": self.odometer,
                     "metrics": self.odometer.metrics,
                     "pc": self.pc,
