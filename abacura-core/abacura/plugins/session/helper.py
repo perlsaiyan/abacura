@@ -53,6 +53,22 @@ class SessionHelper(Plugin):
             panel = Panel(Pretty(self.core_msdp.values.get(variable, None)), highlight=True)
         self.session.output(panel, highlight=True, actionable=False)
 
+    @command(name="gmcp")
+    def gmcp_command(self, package: str = '') -> None:
+        """
+        Dump GMCP values for debugging
+
+        :param package: The name of a package to view, leave blank for all
+        """
+        if not self.core_gmcp.initialized:
+            raise CommandError("GMCP not negotiated by this server")
+
+        if not package:
+            panel = Panel(Pretty(self.core_gmcp.values), highlight=True)
+        else:
+            panel = Panel(Pretty(self.core_gmcp.values.get(package, None)), highlight=True)
+        self.session.output(panel, highlight=True, actionable=False)
+
     @command(name="workers")
     def workers(self, group: str = ""):
         """

@@ -12,6 +12,7 @@ from abacura.mud import OutputMessage
 
 if TYPE_CHECKING:
     from abacura.mud.options.msdp import MSDP
+    from abacura.mud.options.gmcp import GMCPOption
     from abacura.mud.session import Session
     from abacura.config import Config
 
@@ -36,6 +37,7 @@ class Plugin:
         self.config: Config = self._context['config']
         self.director: Director = self._context['director']
         self.core_msdp: MSDP = self._context['core_msdp']
+        self.core_gmcp: GMCPOption = self._context['core_gmcp']
         self.cq: TaskManager = self._context['cq']
         self.output_history: FIFOBuffer[OutputMessage] = self._context['buffer']
         self.output = self.session.output

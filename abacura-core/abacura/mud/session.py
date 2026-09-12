@@ -20,6 +20,7 @@ from abacura.config import Config
 from abacura.mud import BaseSession, OutputMessage
 from abacura.mud.logger import AbacuraLogger
 from abacura.mud.options.msdp import MSDP
+from abacura.mud.options.gmcp import GMCPOption
 from abacura.plugins import command, ContextProvider, CommandError, CommandArgumentError
 from abacura.plugins.director import Director
 from abacura.plugins.loader import PluginLoader
@@ -68,6 +69,9 @@ class Session(BaseSession):
         self.output_history: FIFOBuffer = FIFOBuffer(1000)
 
         self.core_msdp: MSDP = MSDP(self.output, self.send, self)
+        self.core_gmcp: GMCPOption = GMCPOption(
+            self.output, self.send, self,
+            packages=self.config.get_specific_option(self.name, "gmcp_packages"))
         self.options = {}
 
         self.plugin_loader: PluginLoader = PluginLoader()
@@ -94,6 +98,7 @@ class Session(BaseSession):
 
         core_injections = {"config": self.config, "session": self, "app": self.abacura,
                            "sessions": self.abacura.sessions, "core_msdp": self.core_msdp,
+                           "core_gmcp": self.core_gmcp,
                            "cq": TaskManager(),
                            "director": self.director, "buffer": self.output_history}
         self.core_plugin_context = core_injections
@@ -143,7 +148,7 @@ class Session(BaseSession):
         if self.host and self.port:
             log.warning(f"Attempting connection to {self.host} and {self.port} for {self.name}")
             self.abacura.run_worker(
-                telnet_client(self.host, self.port, handlers=[self.core_msdp]),
+                telnet_client(self.host, self.port, handlers=[self.core_msdp, self.core_gmcp]),
                 name=f"socket-{self.name}", group=self.name,
                 description=f"Mud connection for {self.name} ({self.host}:{self.port})")
         else:
