@@ -2,7 +2,7 @@ import asyncio
 from textual import log
 from typing import TYPE_CHECKING
 
-from abacura.mud.options import GA, TelnetOption
+from abacura.mud.options import GA, IAC, SE, TelnetOption
 from abacura.mud.options.ttype import TerminalTypeOption
 from abacura.plugins import Plugin
 from abacura.plugins.events import AbacuraMessage
@@ -143,7 +143,21 @@ class TelnetPlugin(Plugin):
                     c = await reader.read(1)
                     data = c
                     buf = b''
-                    while c != b'\xf0':
+                    # Subnegotiation runs until IAC SE.  A bare SE is payload, not a
+                    # terminator, and IAC in the payload arrives doubled.
+                    while True:
+                        if c == IAC:
+                            nxt = await reader.read(1)
+                            if nxt == SE:
+                                break
+                            if nxt == IAC:
+                                buf = buf + IAC
+                                c = await reader.read(1)
+                                continue
+                            # Not a sequence we know; keep both bytes and carry on
+                            buf = buf + c + nxt
+                            c = await reader.read(1)
+                            continue
                         buf = buf + c
                         c = await reader.read(1)
                     if ord(data) in self.options:
