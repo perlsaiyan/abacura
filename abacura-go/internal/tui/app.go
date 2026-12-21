@@ -149,9 +149,13 @@ type AppModel struct {
 	previewImage image.Image
 	previewPath  string
 
-	// Cached F8 big-map pixel image so View() never re-renders on blink ticks.
-	bigMapKey string
-	bigMapImg *image.RGBA
+	// Cached F8 big-map renders + click selection so View() never re-renders on blink ticks.
+	bigMapKey        string
+	bigMapImg        *image.RGBA
+	bigMapTextKey    string
+	bigMapText       string
+	bigMapSelectVnum string
+	bigMapStatus     string
 
 	// Interactive Tab autocomplete + clickable tab bar + direct AI input mode.
 	tabMatches []string
@@ -350,8 +354,18 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseWheelMsg:
+		mouse := msg.Mouse()
+		if m.showBigMap {
+			if mouse.Button == tea.MouseWheelUp {
+				m.tileZoom = clampInt(m.tileZoom+6, 12, 64)
+				m.ensureView(m.activeSession).cachedMapVnum = ""
+			} else if mouse.Button == tea.MouseWheelDown {
+				m.tileZoom = clampInt(m.tileZoom-6, 12, 64)
+				m.ensureView(m.activeSession).cachedMapVnum = ""
+			}
+			return m, nil
+		}
 		if sv := m.views[m.activeSession]; sv != nil {
-			mouse := msg.Mouse()
 			if mouse.Button == tea.MouseWheelUp {
 				sv.scroll.ScrollUp(3)
 			} else if mouse.Button == tea.MouseWheelDown {
@@ -389,7 +403,7 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 	// 2. Click-to-travel inside F8 full-screen big map modal!
 	if m.showBigMap && (mouse.Button == tea.MouseLeft || mouse.Button == tea.MouseRight) {
 		mapW := max(10, m.width-4)
-		mapH := max(5, m.height-4)
+		mapH := max(5, m.height-5) // border(2) + header(1) + footer(1) + padding
 		relCol := mouse.X - 2
 		relRow := mouse.Y - 2
 		if relCol >= 0 && relCol < mapW && relRow >= 0 && relRow < mapH {
@@ -477,7 +491,22 @@ func (m *AppModel) handleMapRoomClick(mapW, mapH, relCol, relRow int, autoGo, fr
 	}
 	room, found := ses.World().RoomAtCell(sv.vitals.RoomVnum, mapW, mapH, relCol, relRow, sv.mapStyle, m.tileZoom, sv.vitals.Wilderness)
 	if !found || room.Vnum == "" {
+		if fromBigMap {
+			m.bigMapSelectVnum = ""
+			m.bigMapStatus = "No room at clicked cell — click a room tile (LClick: inspect/path, RClick: walk there)"
+		}
 		return m, nil
+	}
+	if fromBigMap {
+		m.bigMapSelectVnum = room.Vnum
+		if room.Vnum == sv.vitals.RoomVnum {
+			m.bigMapStatus = fmt.Sprintf("Current room: [%s] %s (%s)", room.Vnum, room.Name, room.AreaName)
+		} else if p, ok := ses.World().FindPath(sv.vitals.RoomVnum, room.Vnum, atlas.PathOptions{CharLevel: sv.vitals.Level}); ok {
+			m.bigMapStatus = fmt.Sprintf("Selected [%s] %s — %d steps: %s  (Enter or Right-Click to walk)",
+				room.Vnum, room.Name, len(p.Steps), p.Simplified())
+		} else {
+			m.bigMapStatus = fmt.Sprintf("Selected [%s] %s — no known path from %s", room.Vnum, room.Name, sv.vitals.RoomVnum)
+		}
 	}
 	cmdStr := "#travel " + room.Vnum
 	if autoGo {
@@ -665,6 +694,21 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch key {
 		case "esc", "f8", "q":
 			m.showBigMap = false
+			m.saveLayout()
+			return m, nil
+		case "enter":
+			if m.bigMapSelectVnum != "" {
+				dest := m.bigMapSelectVnum
+				target := m.activeSession
+				m.showBigMap = false
+				m.saveLayout()
+				return m, func() tea.Msg {
+					if s, ok := m.mgr.Session(target); ok {
+						s.HandleInput("#goto " + dest)
+					}
+					return nil
+				}
+			}
 			return m, nil
 		case "t":
 			sv := m.ensureView(m.activeSession)
@@ -675,17 +719,14 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			sv.cachedMapVnum = ""
 			m.defaultMapStyle = sv.mapStyle
-			m.saveLayout()
 			return m, nil
 		case "+", "=":
 			m.tileZoom = clampInt(m.tileZoom+6, 12, 64)
 			m.ensureView(m.activeSession).cachedMapVnum = ""
-			m.saveLayout()
 			return m, nil
 		case "-", "_":
 			m.tileZoom = clampInt(m.tileZoom-6, 12, 64)
 			m.ensureView(m.activeSession).cachedMapVnum = ""
-			m.saveLayout()
 			return m, nil
 		}
 	}
@@ -1168,13 +1209,14 @@ func (m *AppModel) renderConfirmBar() string {
 func (m *AppModel) renderBigMapModal() tea.View {
 	sv := m.ensureView(m.activeSession)
 	mapW := max(10, m.width-4)
-	mapH := max(5, m.height-4)
+	mapH := max(5, m.height-5) // border(2) + 1-line header + 1-line footer
 	modeLabel := string(sv.mapStyle)
 	if modeLabel == "" {
 		modeLabel = "auto"
 	}
-	header := m.styles.SidebarTitle.Render(fmt.Sprintf("Atlas Map [%s] %s (%s) [%s %dpx] — LClick:Path  RClick:GoTo  t:Tiles  +/-:Zoom  Esc:Close",
-		sv.vitals.RoomVnum, sv.vitals.RoomName, sv.vitals.AreaName, modeLabel, m.tileZoom))
+	headerStr := fmt.Sprintf("Atlas Map [%s] %s (%s) [%s %dpx] — LClick:Path  RClick:GoTo  t:Tiles  +/-:Zoom  Esc:Close",
+		sv.vitals.RoomVnum, sv.vitals.RoomName, sv.vitals.AreaName, modeLabel, m.tileZoom)
+	header := m.styles.SidebarTitle.Render(truncate(headerStr, mapW))
 
 	body := m.styles.Muted.Render("(No mapped room vnum yet — move rooms or run `abacura import`)")
 	var modalImages []tea.Image
@@ -1199,16 +1241,31 @@ func (m *AppModel) renderBigMapModal() tea.View {
 				}}
 			}
 		} else {
-			rendered := ses.World().RenderMap(sv.vitals.RoomVnum, mapW, mapH, sv.mapStyle, sv.vitals.Wilderness)
-			if rendered != "" {
-				body = rendered
+			tkey := fmt.Sprintf("bigmaptxt-%s-%s-%d-%dx%d-%s-%v", m.activeSession, sv.vitals.RoomVnum, ses.World().Version(), mapW, mapH, sv.mapStyle, sv.vitals.Wilderness)
+			if m.bigMapTextKey != tkey {
+				m.bigMapText = ses.World().RenderMap(sv.vitals.RoomVnum, mapW, mapH, sv.mapStyle, sv.vitals.Wilderness)
+				m.bigMapTextKey = tkey
+			}
+			if m.bigMapText != "" {
+				body = m.bigMapText
 			}
 		}
 	}
 
-	content := m.styles.ModalBox.Width(m.width).Height(m.height).MaxHeight(m.height).Render(header + "\n" + body)
+	bodyBox := lipgloss.NewStyle().Width(mapW).Height(mapH).MaxHeight(mapH).Render(body)
+	footerText := m.bigMapStatus
+	if footerText == "" {
+		footerText = "Click any room to preview path • Right-click (or LClick + Enter) to walk there • Scroll wheel or +/- to zoom"
+	}
+	footer := m.styles.Muted.Render(truncate(footerText, mapW))
+	if m.bigMapSelectVnum != "" {
+		footer = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#9ece6a")).Render(truncate(footerText, mapW))
+	}
+
+	content := m.styles.ModalBox.Width(m.width).Height(m.height).MaxHeight(m.height).Render(header + "\n" + bodyBox + "\n" + footer)
 	v := tea.NewView(content)
 	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
 	v.WindowTitle = fmt.Sprintf("Abacura Map [%s]", m.activeSession)
 	if len(modalImages) > 0 {
 		v.Images = modalImages

@@ -187,11 +187,21 @@ func TestLayoutPersistenceAndTileMapOverlay(t *testing.T) {
 		t.Fatalf("expected 1 native tea.Image in sidebar tile mode, got %d", len(v.Images))
 	}
 
-	// Verify F8 big map modal also renders native tea.Image and toggles zoom with '+'/'-'.
+	// Verify F8 big map modal also renders native tea.Image, enables mouse mode, and supports clicking rooms!
 	m.Update(tea.KeyPressMsg{Code: tea.KeyF8})
 	mv := m.View()
 	if len(mv.Images) != 1 {
 		t.Fatalf("expected 1 native tea.Image in F8 big map tile mode, got %d", len(mv.Images))
+	}
+	if mv.MouseMode != tea.MouseModeCellMotion {
+		t.Fatalf("expected F8 big map to enable MouseModeCellMotion, got %v", mv.MouseMode)
+	}
+	// Click dead center of the F8 big map (room 3001 is centered).
+	mapW := m.width - 4
+	mapH := m.height - 5
+	m.Update(tea.MouseClickMsg(tea.Mouse{X: 2 + mapW/2, Y: 2 + mapH/2, Button: tea.MouseLeft}))
+	if m.bigMapSelectVnum != "3001" || !strings.Contains(m.bigMapStatus, "3001") {
+		t.Fatalf("expected clicking center of F8 big map to select room 3001, got vnum=%q status=%q", m.bigMapSelectVnum, m.bigMapStatus)
 	}
 
 	// Create a brand new AppModel against the same SQLite store and verify layout restored!

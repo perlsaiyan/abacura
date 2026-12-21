@@ -272,8 +272,16 @@ func (w *World) LoadFromDB() (int, error) {
 	}
 
 	w.mu.Lock()
-	w.rooms = loaded
-	w.locations = locs
+	for vnum, r := range loaded {
+		if _, exists := w.rooms[vnum]; !exists {
+			w.rooms[vnum] = r
+		}
+	}
+	for k, l := range locs {
+		if _, exists := w.locations[k]; !exists {
+			w.locations[k] = l
+		}
+	}
 	w.version++
 	w.mu.Unlock()
 

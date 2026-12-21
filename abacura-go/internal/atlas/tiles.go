@@ -200,9 +200,17 @@ func fillRect(img *image.RGBA, x0, y0, x1, y1 int, c color.RGBA) {
 	y0 = max(b.Min.Y, y0)
 	x1 = min(b.Max.X, x1)
 	y1 = min(b.Max.Y, y1)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
 	for y := y0; y < y1; y++ {
+		off := img.PixOffset(x0, y)
 		for x := x0; x < x1; x++ {
-			img.SetRGBA(x, y, c)
+			img.Pix[off] = c.R
+			img.Pix[off+1] = c.G
+			img.Pix[off+2] = c.B
+			img.Pix[off+3] = c.A
+			off += 4
 		}
 	}
 }
@@ -322,8 +330,8 @@ func clampU8(v int) uint8 {
 }
 
 func tileGridDims(cellW, cellH, tilePx int) (gridW, gridH int) {
-	const maxCanvasW = 800
-	const maxCanvasH = 560
+	const maxCanvasW = 560
+	const maxCanvasH = 384
 	if tilePx < 12 {
 		tilePx = 24
 	}
@@ -367,9 +375,30 @@ func (w *World) RoomAtCell(startVnum string, cellW, cellH, relCol, relRow int, s
 	var gw, gh, gx, gy int
 	switch style {
 	case MapStyleTiles:
+		if tilePx < 12 {
+			tilePx = 24
+		}
+		if tilePx > 64 {
+			tilePx = 64
+		}
 		gw, gh = tileGridDims(cellW, cellH, tilePx)
-		gx = (relCol * gw) / cellW
-		gy = (relRow * gh) / cellH
+		// Account for Bubble Tea FitContain letterboxing inside the cell box (~1:2 cell aspect).
+		boxW := float64(cellW) * 8.0
+		boxH := float64(cellH) * 16.0
+		imgW := float64(gw * tilePx)
+		imgH := float64(gh * tilePx)
+		scale := min(boxW/imgW, boxH/imgH)
+		drawW := imgW * scale
+		drawH := imgH * scale
+		offX := (boxW - drawW) / 2.0
+		offY := (boxH - drawH) / 2.0
+		clickX := (float64(relCol) + 0.5) * 8.0
+		clickY := (float64(relRow) + 0.5) * 16.0
+		if clickX < offX || clickX >= offX+drawW || clickY < offY || clickY >= offY+drawH {
+			return Room{}, false
+		}
+		gx = int(((clickX - offX) / drawW) * float64(gw))
+		gy = int(((clickY - offY) / drawH) * float64(gh))
 	case MapStyle5x3:
 		gw, gh = cellW/5, cellH/3
 		if gw < 1 || gh < 1 {
