@@ -45,6 +45,13 @@ func (b *managerAIBridge) SessionGMCP(name string) map[string]any {
 	return nil
 }
 
+func (b *managerAIBridge) SessionItems(name, location string) []map[string]any {
+	if s, ok := b.mgr.Session(name); ok {
+		return s.GMCP.Items(location)
+	}
+	return nil
+}
+
 func (b *managerAIBridge) SessionMSDP(name string) map[string]any {
 	if s, ok := b.mgr.Session(name); ok {
 		return s.MSDP.Snapshot()

@@ -1214,6 +1214,7 @@ func (s *Session) FlushQueue(q string) int                         { return s.Qu
 func (s *Session) RemoveQueuedCmd(cmd string) int                  { return s.Queue.RemoveByCmd(cmd) }
 func (s *Session) QueueLen() int                                   { return len(s.Queue.Snapshot().Tasks) }
 func (s *Session) GMCPValue(pkg string) (any, bool)                { return s.GMCP.Value(pkg) }
+func (s *Session) GMCPItems(loc string) []map[string]any           { return s.GMCP.Items(loc) }
 func (s *Session) MSDPValue(v string) (any, bool)                  { return s.MSDP.Value(v) }
 func (s *Session) ListSessions() []string                          { return s.Manager.SessionNames() }
 

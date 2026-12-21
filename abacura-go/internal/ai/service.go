@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,7 @@ type EngineBridge interface {
 	SessionConnected(name string) bool
 	SessionVitals(name string) mud.GenericVitals
 	SessionGMCP(name string) map[string]any
+	SessionItems(name, location string) []map[string]any
 	SessionMSDP(name string) map[string]any
 	SessionRecentLines(name string, limit int) []string
 	SessionCommsLines(name string, limit int) []string
@@ -180,6 +182,28 @@ func (s *Service) StandardTools() []ToolDef {
 			},
 		},
 		{
+			Name:        "get_items",
+			Description: "Get live merged GMCP Char.Items for a location (default: 'worn'), including durability/condition.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session":  map[string]any{"type": "string"},
+					"location": map[string]any{"type": "string", "description": "Item location (e.g. worn, inv, room)"},
+				},
+			},
+		},
+		{
+			Name:        "get_gmcp",
+			Description: "Get live GMCP telemetry for a session (pass package name like 'Char.Affects', or omit to list packages).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session": map[string]any{"type": "string"},
+					"package": map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
 			Name:        "list_sessions",
 			Description: "List all active MUD sessions and their vitals summary.",
 			Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
@@ -200,6 +224,39 @@ func (s *Service) ExecuteTool(ctx context.Context, defaultSession, actor, name s
 	}
 
 	switch name {
+	case "get_items":
+		loc, _ := args["location"].(string)
+		if loc == "" {
+			loc = "worn"
+		}
+		items := s.Bridge.SessionItems(ses, loc)
+		b, _ := json.Marshal(map[string]any{
+			"session":  ses,
+			"location": loc,
+			"count":    len(items),
+			"items":    items,
+		})
+		return string(b)
+
+	case "get_gmcp":
+		snap := s.Bridge.SessionGMCP(ses)
+		pkg, _ := args["package"].(string)
+		if pkg == "" {
+			pkgs := make([]string, 0, len(snap))
+			for k := range snap {
+				pkgs = append(pkgs, k)
+			}
+			sort.Strings(pkgs)
+			b, _ := json.Marshal(map[string]any{"session": ses, "packages": pkgs})
+			return string(b)
+		}
+		val, ok := snap[pkg]
+		if !ok {
+			return fmt.Sprintf("error: GMCP package %q not received", pkg)
+		}
+		b, _ := json.Marshal(val)
+		return string(b)
+
 	case "list_sessions":
 		var rows []map[string]any
 		for _, n := range s.Bridge.SessionNames() {

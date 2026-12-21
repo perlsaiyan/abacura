@@ -40,6 +40,7 @@ type Host interface {
 	RemoveQueuedCmd(cmd string) int
 	QueueLen() int
 	GMCPValue(pkg string) (any, bool)
+	GMCPItems(location string) []map[string]any
 	MSDPValue(variable string) (any, bool)
 	GetKV(key string) (string, bool, error)
 	SetKV(key, val string) error
@@ -723,6 +724,12 @@ func (rt *Runtime) registerAPI() {
 			return 1
 		}
 		L.Push(GoToLua(L, v))
+		return 1
+	}))
+	sesTbl.RawSetString("items", L.NewFunction(func(L *glua.LState) int {
+		loc := L.OptString(1, "worn")
+		items := rt.host.GMCPItems(loc)
+		L.Push(GoToLua(L, items))
 		return 1
 	}))
 	sesTbl.RawSetString("msdp", L.NewFunction(func(L *glua.LState) int {

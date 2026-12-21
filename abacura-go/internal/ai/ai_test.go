@@ -24,6 +24,7 @@ func (f *fakeBridge) SessionExists(name string) bool                            
 func (f *fakeBridge) SessionConnected(name string) bool                                 { return true }
 func (f *fakeBridge) SessionVitals(name string) mud.GenericVitals                       { return mud.GenericVitals{Name: "Kensho", HP: 400, HPMax: 500, RoomName: "Market Square", RoomVnum: "3001"} }
 func (f *fakeBridge) SessionGMCP(name string) map[string]any                            { return nil }
+func (f *fakeBridge) SessionItems(name, loc string) []map[string]any                    { return nil }
 func (f *fakeBridge) SessionMSDP(name string) map[string]any                            { return nil }
 func (f *fakeBridge) SessionRecentLines(name string, limit int) []string                { return []string{"A goblin snarls at you!"} }
 func (f *fakeBridge) SessionCommsLines(name string, limit int) []string                 { return []string{"Bob tells you, 'meet at recall'"} }

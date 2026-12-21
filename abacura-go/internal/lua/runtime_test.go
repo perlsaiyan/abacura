@@ -56,6 +56,7 @@ func (f *fakeHost) FlushQueue(q string) int                                { ret
 func (f *fakeHost) RemoveQueuedCmd(cmd string) int                         { return 0 }
 func (f *fakeHost) QueueLen() int                                          { return 0 }
 func (f *fakeHost) GMCPValue(pkg string) (any, bool)                       { return nil, false }
+func (f *fakeHost) GMCPItems(location string) []map[string]any             { return nil }
 func (f *fakeHost) MSDPValue(variable string) (any, bool)                  { return nil, false }
 func (f *fakeHost) ListSessions() []string                                 { return []string{"test"} }
 func (f *fakeHost) SendToSession(sessionName, line string) error           { return nil }

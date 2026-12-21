@@ -20,6 +20,7 @@ func (stubBridge) SessionExists(name string) bool                               
 func (stubBridge) SessionConnected(name string) bool                                 { return true }
 func (stubBridge) SessionVitals(name string) mud.GenericVitals                       { return mud.GenericVitals{Name: "Kensho", HP: 900, HPMax: 1000, RoomVnum: "3001"} }
 func (stubBridge) SessionGMCP(name string) map[string]any                            { return nil }
+func (stubBridge) SessionItems(name, loc string) []map[string]any                    { return nil }
 func (stubBridge) SessionMSDP(name string) map[string]any                            { return nil }
 func (stubBridge) SessionRecentLines(name string, limit int) []string                { return []string{"Market Square"} }
 func (stubBridge) SessionCommsLines(name string, limit int) []string                 { return nil }
