@@ -187,7 +187,133 @@ func (a *Adapter) RegisterLua(L *glua.LState) {
 		L.Push(glua.LString(b))
 		return 1
 	}))
+	roomTbl.RawSetString("no_magic", L.NewFunction(func(L *glua.LState) int {
+		a.mu.RLock()
+		vnum := a.state.RoomVnum
+		sr := a.watcher.LastRoom()
+		api := a.api
+		a.mu.RUnlock()
+		noMagic := sr.Flags["NoMagic"]
+		if !noMagic && api != nil && api.World() != nil && vnum != "" {
+			if r, ok := api.World().GetRoom(vnum); ok && r.NoMagic {
+				noMagic = true
+			}
+		}
+		L.Push(glua.LBool(noMagic))
+		return 1
+	}))
+	roomTbl.RawSetString("flags", L.NewFunction(func(L *glua.LState) int {
+		a.mu.RLock()
+		vnum := a.state.RoomVnum
+		sr := a.watcher.LastRoom()
+		api := a.api
+		a.mu.RUnlock()
+		tbl := L.NewTable()
+		for k, v := range sr.Flags {
+			if v {
+				tbl.RawSetString(k, glua.LTrue)
+			}
+		}
+		if api != nil && api.World() != nil && vnum != "" {
+			if r, ok := api.World().GetRoom(vnum); ok {
+				if r.NoMagic {
+					tbl.RawSetString("NoMagic", glua.LTrue)
+				}
+				if r.Bank {
+					tbl.RawSetString("Bank", glua.LTrue)
+				}
+				if r.SetRecall {
+					tbl.RawSetString("SetRecall", glua.LTrue)
+				}
+				if r.Peaceful {
+					tbl.RawSetString("Peaceful", glua.LTrue)
+				}
+				if r.Deathtrap {
+					tbl.RawSetString("Deathtrap", glua.LTrue)
+				}
+			}
+		}
+		L.Push(tbl)
+		return 1
+	}))
 	L.SetGlobal("room", roomTbl)
+
+	charTbl := L.NewTable()
+	charTbl.RawSetString("name", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().Name))
+		return 1
+	}))
+	charTbl.RawSetString("class", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().Class))
+		return 1
+	}))
+	charTbl.RawSetString("race", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().Race))
+		return 1
+	}))
+	charTbl.RawSetString("level", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LNumber(a.Snapshot().Level))
+		return 1
+	}))
+	charTbl.RawSetString("position", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().Position))
+		return 1
+	}))
+	charTbl.RawSetString("stance", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().Stance))
+		return 1
+	}))
+	charTbl.RawSetString("in_combat", L.NewFunction(func(L *glua.LState) int {
+		st := a.Snapshot()
+		L.Push(glua.LBool(st.Opponent != "" || st.OpponentNum > 0))
+		return 1
+	}))
+	charTbl.RawSetString("opponent", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().Opponent))
+		return 1
+	}))
+	charTbl.RawSetString("hp", L.NewFunction(func(L *glua.LState) int { L.Push(glua.LNumber(a.Snapshot().HP)); return 1 }))
+	charTbl.RawSetString("hp_max", L.NewFunction(func(L *glua.LState) int { L.Push(glua.LNumber(a.Snapshot().HPMax)); return 1 }))
+	charTbl.RawSetString("mp", L.NewFunction(func(L *glua.LState) int { L.Push(glua.LNumber(a.Snapshot().MP)); return 1 }))
+	charTbl.RawSetString("mp_max", L.NewFunction(func(L *glua.LState) int { L.Push(glua.LNumber(a.Snapshot().MPMax)); return 1 }))
+	charTbl.RawSetString("sp", L.NewFunction(func(L *glua.LState) int { L.Push(glua.LNumber(a.Snapshot().SP)); return 1 }))
+	charTbl.RawSetString("sp_max", L.NewFunction(func(L *glua.LState) int { L.Push(glua.LNumber(a.Snapshot().SPMax)); return 1 }))
+	charTbl.RawSetString("affects", L.NewFunction(func(L *glua.LState) int {
+		st := a.Snapshot()
+		tbl := L.NewTable()
+		for k, v := range st.Affects {
+			tbl.RawSetString(strings.ToLower(strings.TrimSpace(k)), glua.LNumber(parseAffectHours(v)))
+		}
+		L.Push(tbl)
+		return 1
+	}))
+	charTbl.RawSetString("affect_hours", L.NewFunction(func(L *glua.LState) int {
+		query := strings.ToLower(strings.TrimSpace(L.CheckString(1)))
+		st := a.Snapshot()
+		best := 0
+		for k, v := range st.Affects {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == query || strings.HasPrefix(lk, query) || strings.Contains(lk, query) {
+				if h := parseAffectHours(v); h > best {
+					best = h
+				}
+			}
+		}
+		L.Push(glua.LNumber(best))
+		return 1
+	}))
+	charTbl.RawSetString("group_with_me", L.NewFunction(func(L *glua.LState) int {
+		st := a.Snapshot()
+		cnt := 0
+		for _, gm := range st.Group {
+			if gm.WithLeader {
+				cnt++
+			}
+		}
+		L.Push(glua.LNumber(cnt))
+		return 1
+	}))
+	L.SetGlobal("char", charTbl)
 
 	odoTbl := L.NewTable()
 	odoTbl.RawSetString("xp_per_hour", L.NewFunction(func(L *glua.LState) int {
@@ -1345,6 +1471,27 @@ func trimLen(s string, maxLen int) string {
 		return s[:maxLen]
 	}
 	return s[:maxLen-1] + "…"
+}
+
+func parseAffectHours(raw string) int {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return 0
+	}
+	if strings.Contains(s, "perm") || s == "-1" {
+		return 999
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return 0
+	}
+	if n, err := strconv.Atoi(fields[0]); err == nil {
+		return n
+	}
+	if f, err := strconv.ParseFloat(fields[0], 64); err == nil {
+		return int(f)
+	}
+	return 0
 }
 
 func resolvePassword(passwordCmd, passwordEnv string) string {

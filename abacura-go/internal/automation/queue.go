@@ -267,6 +267,44 @@ func (tq *TaskQueue) FlushByTag(tag string) int {
 	return removed
 }
 
+// RemoveByCmd removes all pending tasks whose command matches cmd (case-insensitive).
+func (tq *TaskQueue) RemoveByCmd(cmd string) int {
+	lower := strings.ToLower(strings.TrimSpace(cmd))
+	if lower == "" {
+		return 0
+	}
+	tq.mu.Lock()
+	drop := make(map[*Task]struct{})
+	for _, t := range tq.tasks {
+		if strings.ToLower(strings.TrimSpace(t.Cmd)) == lower {
+			drop[t] = struct{}{}
+		}
+	}
+	removed := len(drop)
+	if removed > 0 {
+		tq.removeSetLocked(drop)
+	}
+	snap := tq.snapshotLocked(time.Now())
+	tq.mu.Unlock()
+
+	if removed > 0 {
+		tq.emitChange(snap)
+	}
+	return removed
+}
+
+// SetQueueCheck attaches an InsertCheck predicate to a named queue (e.g. non-combat check on "nco").
+func (tq *TaskQueue) SetQueueCheck(queueName string, fn func() bool) {
+	lower := strings.ToLower(queueName)
+	tq.mu.Lock()
+	if pol, ok := tq.queues[lower]; ok {
+		pol.InsertCheck = fn
+		tq.queues[lower] = pol
+	}
+	tq.mu.Unlock()
+	tq.Notify()
+}
+
 // Snapshot returns a copy of current queue state.
 func (tq *TaskQueue) Snapshot() TaskSnapshot {
 	tq.mu.Lock()

@@ -37,6 +37,8 @@ type Host interface {
 	UnsubscribeEventsBySource(source string) int
 	EnqueueTask(t automation.Task) uint64
 	FlushQueue(queueName string) int
+	RemoveQueuedCmd(cmd string) int
+	QueueLen() int
 	GMCPValue(pkg string) (any, bool)
 	MSDPValue(variable string) (any, bool)
 	GetKV(key string) (string, bool, error)
@@ -284,6 +286,20 @@ func (rt *Runtime) WatchDirs(dirs []string, onReload func(path string, err error
 				}
 				if ev.Op&(fsnotify.Write|fsnotify.Create) == 0 {
 					continue
+				}
+				base := filepath.Base(ev.Name)
+				if strings.HasPrefix(base, "_") {
+					// Underscore-prefixed scripts are opt-in per-session; only hot-reload if this session loaded it.
+					abs, err := filepath.Abs(ev.Name)
+					if err != nil {
+						continue
+					}
+					rt.mu.Lock()
+					_, loaded := rt.loadedFiles[abs]
+					rt.mu.Unlock()
+					if !loaded {
+						continue
+					}
 				}
 				now := time.Now()
 				if prev, ok := lastEvent[ev.Name]; ok && now.Sub(prev) < 150*time.Millisecond {
@@ -625,7 +641,49 @@ func (rt *Runtime) registerAPI() {
 		L.Push(glua.LNumber(n))
 		return 1
 	}))
+	qTbl.RawSetString("remove", L.NewFunction(func(L *glua.LState) int {
+		cmd := L.CheckString(1)
+		n := rt.host.RemoveQueuedCmd(cmd)
+		L.Push(glua.LNumber(n))
+		return 1
+	}))
+	qTbl.RawSetString("size", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LNumber(rt.host.QueueLen()))
+		return 1
+	}))
 	L.SetGlobal("queue", qTbl)
+
+	// clock() returns monotonic seconds since process start (safe replacement for os.clock/os.time).
+	startMono := time.Now()
+	L.SetGlobal("clock", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LNumber(time.Since(startMono).Seconds()))
+		return 1
+	}))
+
+	// json module (encode/decode for storing structured Lua tables in SQLite KV state).
+	jTbl := L.NewTable()
+	jTbl.RawSetString("encode", L.NewFunction(func(L *glua.LState) int {
+		v := L.CheckAny(1)
+		b, err := json.Marshal(LuaToGo(v))
+		if err != nil {
+			L.RaiseError("json.encode: %v", err)
+			return 0
+		}
+		L.Push(glua.LString(string(b)))
+		return 1
+	}))
+	jTbl.RawSetString("decode", L.NewFunction(func(L *glua.LState) int {
+		raw := L.CheckString(1)
+		var out any
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			L.Push(glua.LNil)
+			L.Push(glua.LString(err.Error()))
+			return 2
+		}
+		L.Push(GoToLua(L, out))
+		return 1
+	}))
+	L.SetGlobal("json", jTbl)
 
 	// state module (persistent KV backed by SQLite)
 	sTbl := L.NewTable()
@@ -839,6 +897,44 @@ func GoToLua(L *glua.LState, v any) glua.LValue {
 			}
 		}
 		return glua.LString(fmt.Sprint(tv))
+	}
+}
+
+// LuaToGo recursively converts Lua values into Go JSON-marshalable values.
+func LuaToGo(v glua.LValue) any {
+	switch tv := v.(type) {
+	case *glua.LNilType:
+		return nil
+	case glua.LBool:
+		return bool(tv)
+	case glua.LNumber:
+		return float64(tv)
+	case glua.LString:
+		return string(tv)
+	case *glua.LTable:
+		maxN := tv.MaxN()
+		isArray := maxN > 0
+		count := 0
+		tv.ForEach(func(k, _ glua.LValue) {
+			count++
+			if _, ok := k.(glua.LNumber); !ok {
+				isArray = false
+			}
+		})
+		if isArray && count == maxN {
+			arr := make([]any, maxN)
+			for i := 1; i <= maxN; i++ {
+				arr[i-1] = LuaToGo(tv.RawGetInt(i))
+			}
+			return arr
+		}
+		obj := make(map[string]any, count)
+		tv.ForEach(func(k, val glua.LValue) {
+			obj[k.String()] = LuaToGo(val)
+		})
+		return obj
+	default:
+		return v.String()
 	}
 }
 

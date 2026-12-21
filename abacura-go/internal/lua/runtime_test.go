@@ -53,6 +53,8 @@ func (f *fakeHost) SubscribeEvent(eventType, source string, fn func(any))  {}
 func (f *fakeHost) UnsubscribeEventsBySource(source string) int            { return 0 }
 func (f *fakeHost) EnqueueTask(t automation.Task) uint64                   { return 1 }
 func (f *fakeHost) FlushQueue(q string) int                                { return 0 }
+func (f *fakeHost) RemoveQueuedCmd(cmd string) int                         { return 0 }
+func (f *fakeHost) QueueLen() int                                          { return 0 }
 func (f *fakeHost) GMCPValue(pkg string) (any, bool)                       { return nil, false }
 func (f *fakeHost) MSDPValue(variable string) (any, bool)                  { return nil, false }
 func (f *fakeHost) ListSessions() []string                                 { return []string{"test"} }
@@ -120,5 +122,12 @@ func TestLuaSandboxREPLAndHotReload(t *testing.T) {
 	}
 	if p, err := rt.Eval(`atlas.find_path("101").simplified`); err != nil || p != "n" {
 		t.Fatalf("atlas.find_path('101').simplified = (%q, %v), want ('n', nil)", p, err)
+	}
+	// Verify clock() and json.encode / json.decode roundtrip.
+	if res, err := rt.Eval(`json.decode(json.encode({buffs={"bless","barkskin"}, on=true})).buffs[2]`); err != nil || res != "barkskin" {
+		t.Fatalf("json roundtrip = (%q, %v), want ('barkskin', nil)", res, err)
+	}
+	if res, err := rt.Eval(`clock() >= 0`); err != nil || res != "true" {
+		t.Fatalf("clock() >= 0 = (%q, %v), want ('true', nil)", res, err)
 	}
 }

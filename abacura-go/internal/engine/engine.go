@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -300,6 +301,8 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 			})
 		},
 	)
+	s.Queue.SetQueueCheck("nco", func() bool { return !s.Vitals().InCombat })
+	s.Queue.SetQueueCheck("combat", func() bool { return s.Vitals().InCombat })
 
 	s.GMCP = protocol.NewGMCPHandler("Abacura", "2.0.0", sc.GMCPPackages,
 		func(msg protocol.GMCPMessage) {
@@ -393,6 +396,9 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 
 	// Load configured global script dirs and session-specific Lua scripts.
 	for _, dir := range m.Config.Global.ScriptDirs {
+		if dir != "" {
+			_ = os.MkdirAll(dir, 0o700)
+		}
 		for _, err := range s.Lua.LoadDir(dir) {
 			s.OutputClient(fmt.Sprintf("[lua load error] %v", err))
 		}
@@ -1205,6 +1211,8 @@ func (s *Session) AddTicker(t *automation.Ticker) string           { return s.Ti
 func (s *Session) RemoveTickersBySource(src string) int            { return s.Tickers.RemoveBySource(src) }
 func (s *Session) EnqueueTask(t automation.Task) uint64            { return s.Queue.Add(t) }
 func (s *Session) FlushQueue(q string) int                         { return s.Queue.Flush(q) }
+func (s *Session) RemoveQueuedCmd(cmd string) int                  { return s.Queue.RemoveByCmd(cmd) }
+func (s *Session) QueueLen() int                                   { return len(s.Queue.Snapshot().Tasks) }
 func (s *Session) GMCPValue(pkg string) (any, bool)                { return s.GMCP.Value(pkg) }
 func (s *Session) MSDPValue(v string) (any, bool)                  { return s.MSDP.Value(v) }
 func (s *Session) ListSessions() []string                          { return s.Manager.SessionNames() }
