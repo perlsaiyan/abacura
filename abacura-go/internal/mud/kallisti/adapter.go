@@ -89,15 +89,31 @@ type State struct {
 	MudQueue        int
 }
 
+// msdpRoomDraft buffers alphabetical MSDP room variables until ROOM_VNUM arrives so
+// partial MSDP updates never corrupt the previously visited room.
+type msdpRoomDraft struct {
+	hasArea    bool
+	area       string
+	hasName    bool
+	name       string
+	hasTerrain bool
+	terrain    string
+	hasExits   bool
+	exits      map[string]string
+}
+
 // Adapter implements mud.Adapter, mud.WorldConfigurer, mud.Initializable, and mud.PanelRenderer
 // for Legends of Kallisti — completely swappable via `mud = "kallisti"` in config.
 type Adapter struct {
-	mu       sync.RWMutex
-	state    State
-	wild     WildernessGrid
-	watcher  RoomWatcher
-	odometer *Odometer
-	api      mud.SessionAPI
+	mu           sync.RWMutex
+	state        State
+	hasGMCP      bool
+	msdpDraft    msdpRoomDraft
+	pendingFlags map[string]map[string]bool
+	wild         WildernessGrid
+	watcher      RoomWatcher
+	odometer     *Odometer
+	api          mud.SessionAPI
 }
 
 func New() *Adapter {
@@ -107,7 +123,8 @@ func New() *Adapter {
 			RoomExits: make(map[string]string),
 			Affects:   make(map[string]string),
 		},
-		odometer: NewOdometer(),
+		pendingFlags: make(map[string]map[string]bool),
+		odometer:     NewOdometer(),
 	}
 }
 
@@ -741,6 +758,8 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 		}
 	case "Room.Info":
 		if isMap {
+			a.hasGMCP = true
+			a.msdpDraft = msdpRoomDraft{}
 			if s, ok := strField(m, "vnum"); ok {
 				a.state.RoomVnum = s
 			} else if s, ok := strField(m, "num"); ok {
@@ -885,25 +904,58 @@ func (a *Adapter) OnMSDP(variable string, value any) {
 	case "QUEUE":
 		a.state.MudQueue = atoi()
 	case "ROOM_VNUM":
-		a.state.RoomVnum = s
-	case "ROOM_NAME":
-		a.state.RoomName = s
-	case "ROOM_TERRAIN":
-		a.state.RoomTerrain = s
-	case "AREA_NAME":
-		if s != "" && s != a.state.AreaName {
-			a.odometer.Start(s, a.state.XP, a.state.Gold+a.state.BankGold)
+		if a.hasGMCP {
+			return
 		}
-		a.state.AreaName = s
+		a.state.RoomVnum = s
+		if a.msdpDraft.hasArea {
+			if a.msdpDraft.area != "" && a.msdpDraft.area != a.state.AreaName {
+				a.odometer.Start(a.msdpDraft.area, a.state.XP, a.state.Gold+a.state.BankGold)
+			}
+			a.state.AreaName = a.msdpDraft.area
+		}
+		if a.msdpDraft.hasName {
+			a.state.RoomName = a.msdpDraft.name
+		}
+		if a.msdpDraft.hasTerrain {
+			a.state.RoomTerrain = a.msdpDraft.terrain
+		}
+		if a.msdpDraft.hasExits {
+			a.state.RoomExits = a.msdpDraft.exits
+		}
+		a.msdpDraft = msdpRoomDraft{}
+		a.upsertRoomFromStateLocked()
+	case "ROOM_NAME":
+		if a.hasGMCP {
+			return
+		}
+		a.msdpDraft.hasName = true
+		a.msdpDraft.name = s
+	case "ROOM_TERRAIN":
+		if a.hasGMCP {
+			return
+		}
+		a.msdpDraft.hasTerrain = true
+		a.msdpDraft.terrain = s
+	case "AREA_NAME":
+		if a.hasGMCP {
+			return
+		}
+		a.msdpDraft.hasArea = true
+		a.msdpDraft.area = s
 	case "ROOM_EXITS":
-		// MSDP sends ROOM_EXITS alphabetically BEFORE ROOM_VNUM, so NEVER upsert here!
-		// Rooms are saved atomically on GMCP Room.Info or finalized on OnPrompt.
+		if a.hasGMCP {
+			return
+		}
+		// MSDP sends ROOM_EXITS alphabetically BEFORE ROOM_VNUM, so buffer in msdpDraft
+		// and only commit atomically when ROOM_VNUM arrives.
 		if tbl, ok := value.(map[string]any); ok {
 			ex := make(map[string]string, len(tbl))
 			for k, v := range tbl {
 				ex[k] = fmt.Sprint(v)
 			}
-			a.state.RoomExits = ex
+			a.msdpDraft.hasExits = true
+			a.msdpDraft.exits = ex
 		}
 	case "AFFECTS":
 		if tbl, ok := value.(map[string]any); ok {
@@ -932,65 +984,58 @@ func (a *Adapter) OnLine(raw, stripped string) {
 func (a *Adapter) OnPrompt(_, _ string) {
 	a.mu.Lock()
 	st := a.state
-	sr, ok := a.watcher.OnPrompt(st.RoomVnum, st.RoomName, st.AreaName, st.RoomTerrain)
+	sr, ok := a.watcher.OnPrompt(st.RoomVnum, "", st.AreaName, st.RoomTerrain)
+	if !ok {
+		a.mu.Unlock()
+		return
+	}
 	api := a.api
+	parsedName := strings.TrimSpace(sr.Name)
+	stateName := strings.TrimSpace(st.RoomName)
+
+	// Only merge ANSI header flags onto the current room if the captured room header matches
+	// the atomic GMCP/MSDP RoomName (prompt text can arrive before Room.Info when walking).
+	// If it doesn't match yet, stash the flags by room name so upsertRoomFromStateLocked applies them
+	// the moment Room.Info / ROOM_VNUM arrives.
+	if parsedName != "" && !strings.EqualFold(parsedName, stateName) {
+		if len(sr.Flags) > 0 {
+			if len(a.pendingFlags) > 16 {
+				a.pendingFlags = make(map[string]map[string]bool)
+			}
+			a.pendingFlags[strings.ToLower(parsedName)] = sr.Flags
+		}
+		a.mu.Unlock()
+		return
+	}
 	a.mu.Unlock()
 
-	if !ok || api == nil || st.RoomVnum == "" || st.RoomVnum == "?" {
+	if api == nil || st.RoomVnum == "" || st.RoomVnum == "?" || len(sr.Flags) == 0 {
 		return
 	}
 	w := api.World()
 	if w == nil {
 		return
 	}
-
-	// Merge scanned room & exits into the shared Atlas asynchronously (never blocks UI!).
 	existing, exists := w.GetRoom(st.RoomVnum)
 	if !exists {
-		existing = atlas.Room{
-			MUD:   "kallisti",
-			Vnum:  st.RoomVnum,
-			Exits: make(map[string]atlas.Exit),
-		}
+		return
 	}
-	existing.AreaName = st.AreaName
-	if st.RoomName != "" {
-		existing.Name = st.RoomName
-	} else if sr.Name != "" {
-		existing.Name = sr.Name
-	}
-	if st.RoomTerrain != "" {
-		existing.Terrain = st.RoomTerrain
-	}
-	existing.Bank = sr.Flags["Bank"]
-	existing.SetRecall = sr.Flags["SetRecall"]
-	existing.WildMagic = sr.Flags["Wild Magic"]
-	existing.RegenHP = sr.Flags["RegenHp"]
-	existing.RegenMP = sr.Flags["RegenMp"]
-	existing.RegenSP = sr.Flags["RegenSp"]
-	existing.NoMagic = existing.NoMagic || sr.Flags["NoMagic"]
-	existing.NoRecall = existing.NoRecall || sr.Flags["Warded"]
-	existing.LastVisited = time.Now()
-
-	for dir, toVal := range st.RoomExits {
-		ex := existing.Exits[dir]
-		ex.FromVnum = st.RoomVnum
-		ex.Direction = dir
-		if ex.MaxLevel == 0 {
-			ex.MaxLevel = 110
-		}
-		if toVal == "L" {
-			ex.Locks = true
-			ex.Closes = true
-		} else if toVal == "C" {
-			ex.Closes = true
-		} else if toVal != "" && toVal != "?" {
-			ex.ToVnum = toVal
-		}
-		existing.Exits[dir] = ex
-	}
-
+	applyRoomFlags(&existing, sr.Flags)
 	w.UpsertRoom(existing)
+}
+
+func applyRoomFlags(r *atlas.Room, flags map[string]bool) {
+	if len(flags) == 0 {
+		return
+	}
+	r.Bank = r.Bank || flags["Bank"]
+	r.SetRecall = r.SetRecall || flags["SetRecall"]
+	r.WildMagic = r.WildMagic || flags["Wild Magic"]
+	r.RegenHP = r.RegenHP || flags["RegenHp"]
+	r.RegenMP = r.RegenMP || flags["RegenMp"]
+	r.RegenSP = r.RegenSP || flags["RegenSp"]
+	r.NoMagic = r.NoMagic || flags["NoMagic"]
+	r.NoRecall = r.NoRecall || flags["Warded"]
 }
 
 func (a *Adapter) upsertRoomFromStateLocked() {
@@ -1014,6 +1059,11 @@ func (a *Adapter) upsertRoomFromStateLocked() {
 	}
 	if a.state.RoomName != "" {
 		existing.Name = a.state.RoomName
+		key := strings.ToLower(strings.TrimSpace(a.state.RoomName))
+		if flags, ok := a.pendingFlags[key]; ok {
+			applyRoomFlags(&existing, flags)
+			delete(a.pendingFlags, key)
+		}
 	}
 	if a.state.RoomTerrain != "" {
 		existing.Terrain = a.state.RoomTerrain

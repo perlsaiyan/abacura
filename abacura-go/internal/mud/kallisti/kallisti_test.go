@@ -138,6 +138,87 @@ func TestMSDPNoStaleExitSelfLoop(t *testing.T) {
 	}
 }
 
+func TestPromptBeforeRoomInfoDoesNotCorruptPreviousRoom(t *testing.T) {
+	w := atlas.NewWorld("kallisti", nil)
+	a := New()
+	a.InitSession(&testSessionAPI{w: w})
+
+	// Standing in Temple of Midgaard (3001).
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "3001", "name": "The Temple Of Midgaard", "area": "Midgaard City", "terrain": "Inside",
+		"exits": map[string]any{"north": "3054", "south": "3005"},
+	})
+
+	// Walk south to 3005 (The Temple Plaza): room text + prompt + partial MSDP arrive BEFORE Room.Info!
+	a.OnMSDP("ROOM_EXITS", map[string]any{"north": "3001", "south": "3014", "west": "3004"})
+	a.OnMSDP("ROOM_NAME", "The Temple Plaza")
+	a.OnLine("\x1b[1;35mThe Temple Plaza [ Bank SetRecall ] [ N S W ]\x1b[0m", "The Temple Plaza [ Bank SetRecall ] [ N S W ]")
+	a.OnPrompt("< Pif | 9618h >", "< Pif | 9618h >")
+
+	// 3001 must NOT be renamed to "The Temple Plaza" or get a north -> 3001 self-loop!
+	r3001, ok := w.GetRoom("3001")
+	if !ok {
+		t.Fatalf("room 3001 missing")
+	}
+	if r3001.Name != "The Temple Of Midgaard" {
+		t.Fatalf("room 3001 name corrupted to %q", r3001.Name)
+	}
+	if got := r3001.Exits["north"].ToVnum; got != "3054" {
+		t.Fatalf("room 3001 north exit corrupted to %q (want 3054)", got)
+	}
+	if r3001.Bank {
+		t.Fatalf("room 3001 should not inherit 3005's Bank flag")
+	}
+
+	// Now Room.Info for 3005 arrives — stashed flags should apply cleanly to 3005.
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "3005", "name": "The Temple Plaza", "area": "Midgaard City", "terrain": "City",
+		"exits": map[string]any{"north": "3001", "south": "3014", "west": "3004"},
+	})
+	r3005, ok := w.GetRoom("3005")
+	if !ok {
+		t.Fatalf("room 3005 missing")
+	}
+	if r3005.Name != "The Temple Plaza" || !r3005.Bank || !r3005.SetRecall {
+		t.Fatalf("room 3005 expected Bank+SetRecall flags applied from stashed prompt, got %+v", r3005)
+	}
+	if r3005.Exits["north"].ToVnum != "3001" {
+		t.Fatalf("room 3005 north exit = %+v, want 3001", r3005.Exits["north"])
+	}
+}
+
+func TestMSDPOnlyAtomicRoomCommitOnVnum(t *testing.T) {
+	w := atlas.NewWorld("kallisti", nil)
+	a := New()
+	a.InitSession(&testSessionAPI{w: w})
+
+	// First room arrives purely via MSDP (alphabetical order).
+	a.OnMSDP("AREA_NAME", "Midgaard City")
+	a.OnMSDP("ROOM_EXITS", map[string]any{"north": "3054", "south": "3005"})
+	a.OnMSDP("ROOM_NAME", "The Temple Of Midgaard")
+	a.OnMSDP("ROOM_TERRAIN", "Inside")
+	a.OnMSDP("ROOM_VNUM", "3001")
+
+	// Move south: partial MSDP arrives, then prompt, then ROOM_VNUM.
+	a.OnMSDP("ROOM_EXITS", map[string]any{"north": "3001", "south": "3014"})
+	a.OnMSDP("ROOM_NAME", "The Temple Plaza")
+	a.OnLine("\x1b[1;35mThe Temple Plaza [ N S ]\x1b[0m", "The Temple Plaza [ N S ]")
+	a.OnPrompt("< Pif >", "< Pif >")
+
+	// Before ROOM_VNUM arrives, 3001 must still be intact.
+	r3001, _ := w.GetRoom("3001")
+	if r3001.Name != "The Temple Of Midgaard" || r3001.Exits["north"].ToVnum != "3054" {
+		t.Fatalf("3001 corrupted before ROOM_VNUM: %+v", r3001)
+	}
+
+	// Now ROOM_VNUM arrives and atomically commits 3005.
+	a.OnMSDP("ROOM_VNUM", "3005")
+	r3005, ok := w.GetRoom("3005")
+	if !ok || r3005.Name != "The Temple Plaza" || r3005.Exits["north"].ToVnum != "3001" {
+		t.Fatalf("3005 not atomically committed on ROOM_VNUM: %+v", r3005)
+	}
+}
+
 func TestAutoLoginSendsSecretSilently(t *testing.T) {
 	t.Setenv("TEST_KALLISTI_PW", "s3cr3t!")
 	tm := automation.NewTriggerManager()
