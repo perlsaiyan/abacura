@@ -708,10 +708,16 @@ func (rt *Runtime) registerAPI() {
 	}))
 	L.SetGlobal("queue", qTbl)
 
-	// clock() returns monotonic seconds since process start (safe replacement for os.clock/os.time).
+	// clock() returns monotonic seconds since process start (safe replacement for os.clock).
 	startMono := time.Now()
 	L.SetGlobal("clock", L.NewFunction(func(L *glua.LState) int {
 		L.Push(glua.LNumber(time.Since(startMono).Seconds()))
+		return 1
+	}))
+
+	// unix_time() returns wall-clock Unix seconds (safe read-only clock for persisted timers across restarts).
+	L.SetGlobal("unix_time", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LNumber(float64(time.Now().UnixNano()) / 1e9))
 		return 1
 	}))
 

@@ -132,4 +132,7 @@ func TestLuaSandboxREPLAndHotReload(t *testing.T) {
 	if res, err := rt.Eval(`clock() >= 0`); err != nil || res != "true" {
 		t.Fatalf("clock() >= 0 = (%q, %v), want ('true', nil)", res, err)
 	}
+	if res, err := rt.Eval(`unix_time() > 1700000000`); err != nil || res != "true" {
+		t.Fatalf("unix_time() > 1700000000 = (%q, %v), want ('true', nil)", res, err)
+	}
 }
