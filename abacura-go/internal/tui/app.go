@@ -71,10 +71,17 @@ func DefaultStyles() Styles {
 	}
 }
 
+type tabHitBox struct {
+	startX int
+	endX   int
+	name   string
+}
+
 type sessionView struct {
 	scroll       *ScrollView
 	comms        []string
 	aiEntries    []ai.CopilotEntry
+	aiStreaming  string
 	vitals       mud.GenericVitals
 	queue        automation.TaskSnapshot
 	mapStyle     atlas.MapStyle
@@ -144,6 +151,12 @@ type AppModel struct {
 	// Cached F8 big-map pixel image so View() never re-renders on blink ticks.
 	bigMapKey string
 	bigMapImg *image.RGBA
+
+	// Interactive Tab autocomplete + clickable tab bar + direct AI input mode.
+	tabMatches []string
+	tabIdx     int
+	tabBoxes   []tabHitBox
+	aiInput    bool
 
 	flushArmed bool
 	views      map[string]*sessionView
@@ -325,13 +338,70 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	mouse := msg.Mouse()
-	if mouse.Button != tea.MouseLeft {
+
+	// 1. Clickable top session tab bar (row 0).
+	if mouse.Y == 0 && mouse.Button == tea.MouseLeft && !m.showBigMap {
+		for _, tb := range m.tabBoxes {
+			if mouse.X >= tb.startX && mouse.X < tb.endX {
+				target := tb.name
+				m.activeSession = target
+				m.syncPasswordMode()
+				m.relayout()
+				return m, func() tea.Msg {
+					m.mgr.SetActive(target)
+					return nil
+				}
+			}
+		}
 		return m, nil
 	}
+
+	// 2. Click-to-travel inside F8 full-screen big map modal!
+	if m.showBigMap && (mouse.Button == tea.MouseLeft || mouse.Button == tea.MouseRight) {
+		mapW := max(10, m.width-4)
+		mapH := max(5, m.height-4)
+		relCol := mouse.X - 2
+		relRow := mouse.Y - 2
+		if relCol >= 0 && relCol < mapW && relRow >= 0 && relRow < mapH {
+			return m.handleMapRoomClick(mapW, mapH, relCol, relRow, mouse.Button == tea.MouseRight || mouse.Mod.Contains(tea.ModAlt), true)
+		}
+		return m, nil
+	}
+
 	leftW, rightW, aiW := m.sidebarWidths()
 	centerW := max(20, m.width-leftW-rightW-aiW)
 
-	// Hit-test vertical borders within +/-1 column for effortless dragging.
+	// 3. Click inside AI drawer toggles direct AI chat input mode.
+	if aiW > 0 && mouse.Button == tea.MouseLeft {
+		aiStart := leftW + centerW + rightW
+		if mouse.X > aiStart+1 && mouse.X < m.width {
+			m.setAIInputMode(true)
+			return m, nil
+		}
+	}
+
+	// 4. Right-click or left-click on sidebar minimap rooms (click-to-travel!).
+	if rightW > 0 && (mouse.Button == tea.MouseLeft || mouse.Button == tea.MouseRight) {
+		rightEdge := leftW + centerW
+		commsH := 0
+		if m.showComms {
+			commsH = 6
+		}
+		bodyH := max(5, m.height-1-commsH-m.confirmHeight()-1-2)
+		mapH := m.effectiveMapHeight(bodyH)
+		mapX := rightEdge + 2
+		mapY := 1 + commsH + 2
+		innerW := max(10, rightW-4)
+		if mouse.X >= mapX && mouse.X < mapX+innerW && mouse.Y >= mapY && mouse.Y < mapY+mapH {
+			return m.handleMapRoomClick(innerW, mapH, mouse.X-mapX, mouse.Y-mapY, mouse.Button == tea.MouseRight || mouse.Mod.Contains(tea.ModAlt), false)
+		}
+	}
+
+	if mouse.Button != tea.MouseLeft {
+		return m, nil
+	}
+
+	// 5. Hit-test vertical borders & horizontal map resize handle.
 	if leftW > 0 && absInt(mouse.X-(leftW-1)) <= 1 {
 		m.dragTarget = "left"
 		return m, nil
@@ -342,7 +412,6 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 			m.dragTarget = "right"
 			return m, nil
 		}
-		// Hit-test the horizontal map resize handle inside the right sidebar.
 		if mouse.X > rightEdge && mouse.X < rightEdge+rightW-1 {
 			commsH := 0
 			if m.showComms {
@@ -365,6 +434,48 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 		}
 	}
 	return m, nil
+}
+
+func (m *AppModel) handleMapRoomClick(mapW, mapH, relCol, relRow int, autoGo, fromBigMap bool) (tea.Model, tea.Cmd) {
+	ses, ok := m.mgr.Session(m.activeSession)
+	if !ok || ses.World() == nil {
+		return m, nil
+	}
+	sv := m.ensureView(m.activeSession)
+	if sv.vitals.RoomVnum == "" {
+		return m, nil
+	}
+	room, found := ses.World().RoomAtCell(sv.vitals.RoomVnum, mapW, mapH, relCol, relRow, sv.mapStyle, m.tileZoom, sv.vitals.Wilderness)
+	if !found || room.Vnum == "" {
+		return m, nil
+	}
+	cmdStr := "#travel " + room.Vnum
+	if autoGo {
+		cmdStr = "#goto " + room.Vnum
+		if fromBigMap {
+			m.showBigMap = false
+		}
+	}
+	target := m.activeSession
+	return m, func() tea.Msg {
+		if s, ok := m.mgr.Session(target); ok {
+			s.HandleInput(cmdStr)
+		}
+		return nil
+	}
+}
+
+func (m *AppModel) setAIInputMode(on bool) {
+	m.aiInput = on
+	if on {
+		if !m.showAIDrawer {
+			m.showAIDrawer = true
+			m.relayout()
+		}
+		m.input.Prompt = "AI ❯ "
+	} else {
+		m.input.Prompt = "❯ "
+	}
 }
 
 func (m *AppModel) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd) {
@@ -472,9 +583,22 @@ func (m *AppModel) handleEngineEvent(ev engine.UIEvent) (tea.Model, tea.Cmd) {
 	case engine.UIEventAIDrawer:
 		sv := m.ensureView(ev.Session)
 		sv.aiEntries = ev.DrawerEntries
+		sv.aiStreaming = ""
 		if !m.showAIDrawer && len(ev.DrawerEntries) > 0 {
 			m.showAIDrawer = true
 			m.relayout()
+		}
+
+	case engine.UIEventAIStreamDelta:
+		sv := m.ensureView(ev.Session)
+		if ev.StreamDone {
+			sv.aiStreaming = ""
+		} else {
+			sv.aiStreaming += ev.StreamDelta
+			if !m.showAIDrawer {
+				m.showAIDrawer = true
+				m.relayout()
+			}
 		}
 
 	case engine.UIEventAIPending:
@@ -536,8 +660,36 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.previewPath = ""
 		return m, nil
 	}
+	if m.aiInput && key == "esc" {
+		m.setAIInputMode(false)
+		return m, nil
+	}
+
+	// Reset Tab completion cycle on any non-Tab keypress.
+	if key != "tab" {
+		m.tabMatches = nil
+		m.tabIdx = 0
+	}
 
 	switch key {
+	case "tab":
+		if len(m.tabMatches) == 0 {
+			if ses, ok := m.mgr.Session(m.activeSession); ok {
+				m.tabMatches = ses.CompleteInput(m.input.Value())
+				m.tabIdx = 0
+			}
+		}
+		if len(m.tabMatches) > 0 {
+			m.input.SetValue(m.tabMatches[m.tabIdx])
+			m.input.CursorEnd()
+			m.tabIdx = (m.tabIdx + 1) % len(m.tabMatches)
+		}
+		return m, nil
+
+	case "alt+a":
+		m.setAIInputMode(!m.aiInput)
+		return m, nil
+
 	case "ctrl+q":
 		return m, tea.Quit
 
@@ -697,9 +849,13 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.input.Reset()
 
 		target := m.activeSession
+		toRun := val
+		if m.aiInput && strings.TrimSpace(val) != "" && !strings.HasPrefix(strings.TrimSpace(val), "#") {
+			toRun = "#ai " + strings.TrimSpace(val)
+		}
 		return m, func() tea.Msg {
 			if ses, ok := m.mgr.Session(target); ok {
-				ses.HandleInput(val)
+				ses.HandleInput(toRun)
 			}
 			return nil
 		}
@@ -975,7 +1131,7 @@ func (m *AppModel) renderBigMapModal() tea.View {
 	if modeLabel == "" {
 		modeLabel = "auto"
 	}
-	header := m.styles.SidebarTitle.Render(fmt.Sprintf("Atlas Map [%s] %s (%s) [%s %dpx] — t:Tiles  +/-:Zoom  F8/Esc:Close",
+	header := m.styles.SidebarTitle.Render(fmt.Sprintf("Atlas Map [%s] %s (%s) [%s %dpx] — LClick:Path  RClick:GoTo  t:Tiles  +/-:Zoom  Esc:Close",
 		sv.vitals.RoomVnum, sv.vitals.RoomName, sv.vitals.AreaName, modeLabel, m.tileZoom))
 
 	body := m.styles.Muted.Render("(No mapped room vnum yet — move rooms or run `abacura import`)")
@@ -1021,6 +1177,8 @@ func (m *AppModel) renderBigMapModal() tea.View {
 func (m *AppModel) renderTabBar() string {
 	names := m.mgr.SessionNames()
 	var tabs []string
+	m.tabBoxes = m.tabBoxes[:0]
+	curX := 0
 	for i, name := range names {
 		sv := m.ensureView(name)
 		ses, _ := m.mgr.Session(name)
@@ -1037,11 +1195,16 @@ func (m *AppModel) renderTabBar() string {
 				label += " " + m.styles.TabBadge.Render(fmt.Sprintf("+%d", unread))
 			}
 		}
+		var rendered string
 		if name == m.activeSession {
-			tabs = append(tabs, m.styles.TabActive.Render(label))
+			rendered = m.styles.TabActive.Render(label)
 		} else {
-			tabs = append(tabs, m.styles.TabInactive.Render(label))
+			rendered = m.styles.TabInactive.Render(label)
 		}
+		w := lipgloss.Width(rendered)
+		m.tabBoxes = append(m.tabBoxes, tabHitBox{startX: curX, endX: curX + w, name: name})
+		curX += w + 1
+		tabs = append(tabs, rendered)
 	}
 	rightHints := m.styles.Muted.Render(" F2:L F3:R F4:Comms F5:AI F6:Split F8:Map Ctrl+X:KillAI ")
 	left := strings.Join(tabs, " ")
@@ -1243,13 +1406,17 @@ func (m *AppModel) renderAIDrawer(width, height int) string {
 	}
 
 	var b strings.Builder
-	b.WriteString(m.styles.SidebarTitle.Render("AI Copilot") + "\n")
-	b.WriteString(m.styles.Muted.Render(fmt.Sprintf("Mode: %s | Ctrl+X: Kill", mode)) + "\n\n")
+	title := "AI Copilot"
+	if m.aiInput {
+		title = "AI Copilot [ACTIVE - Esc]"
+	}
+	b.WriteString(m.styles.SidebarTitle.Render(title) + "\n")
+	b.WriteString(m.styles.Muted.Render(fmt.Sprintf("Mode: %s | Alt+A:Chat | Ctrl+X:Kill", mode)) + "\n\n")
 
-	if len(sv.aiEntries) == 0 {
-		b.WriteString(m.styles.Muted.Render("Try:\n#ai <question>\n#ai digest comms\n#ai author heal.lua ...\n#ai mode confirm\n#ai agent start <goal>"))
+	if len(sv.aiEntries) == 0 && sv.aiStreaming == "" {
+		b.WriteString(m.styles.Muted.Render("Click here or Alt+A to chat!\n\nOr try:\n#ai status\n#ai digest comms\n#ai author heal.lua ...\n#ai mode confirm\n#ai agent start <goal>"))
 	} else {
-		start := max(0, len(sv.aiEntries)-8)
+		start := max(0, len(sv.aiEntries)-7)
 		for _, e := range sv.aiEntries[start:] {
 			prefix := "AI"
 			switch e.Role {
@@ -1261,6 +1428,9 @@ func (m *AppModel) renderAIDrawer(width, height int) string {
 				prefix = "Sys"
 			}
 			fmt.Fprintf(&b, "%s %s\n\n", m.styles.SidebarTitle.Render("["+prefix+"]"), truncate(e.Text, max(20, innerW*4)))
+		}
+		if sv.aiStreaming != "" {
+			fmt.Fprintf(&b, "%s %s▌\n", m.styles.SidebarTitle.Render("[AI…]"), truncate(sv.aiStreaming, max(20, innerW*5)))
 		}
 	}
 	return box.Render(b.String())

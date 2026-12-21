@@ -492,6 +492,18 @@ func (w *World) LocationsForVnum(vnum string) []Location {
 	return out
 }
 
+// ListLocations returns all saved bookmarks sorted by category.name.
+func (w *World) ListLocations() []Location {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	out := make([]Location, 0, len(w.locations))
+	for _, l := range w.locations {
+		out = append(out, l)
+	}
+	sort.Slice(out, func(i, j int) bool { return lKey(out[i]) < lKey(out[j]) })
+	return out
+}
+
 // Close flushes pending async room saves cleanly.
 func (w *World) Close() {
 	w.mu.Lock()

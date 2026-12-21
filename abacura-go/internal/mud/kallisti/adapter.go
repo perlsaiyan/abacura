@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"charm.land/lipgloss/v2"
+	glua "github.com/yuin/gopher-lua"
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
@@ -111,6 +112,121 @@ func New() *Adapter {
 }
 
 func (a *Adapter) Name() string { return "kallisti" }
+
+// RegisterLua exposes Kallisti's live `room` (RoomWatcher) and `odometer` globals to Lua scripts and `##` REPL.
+func (a *Adapter) RegisterLua(L *glua.LState) {
+	roomTbl := L.NewTable()
+	roomTbl.RawSetString("vnum", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().RoomVnum))
+		return 1
+	}))
+	roomTbl.RawSetString("name", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().RoomName))
+		return 1
+	}))
+	roomTbl.RawSetString("area", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().AreaName))
+		return 1
+	}))
+	roomTbl.RawSetString("mobs", L.NewFunction(func(L *glua.LState) int {
+		a.mu.RLock()
+		mobs := append([]ScannedEntity(nil), a.watcher.LastRoom().Mobs...)
+		a.mu.RUnlock()
+		L.Push(entitiesToLua(L, mobs))
+		return 1
+	}))
+	roomTbl.RawSetString("players", L.NewFunction(func(L *glua.LState) int {
+		a.mu.RLock()
+		pcs := append([]ScannedEntity(nil), a.watcher.LastRoom().Players...)
+		a.mu.RUnlock()
+		L.Push(entitiesToLua(L, pcs))
+		return 1
+	}))
+	roomTbl.RawSetString("items", L.NewFunction(func(L *glua.LState) int {
+		a.mu.RLock()
+		items := append([]ScannedEntity(nil), a.watcher.LastRoom().Items...)
+		a.mu.RUnlock()
+		L.Push(entitiesToLua(L, items))
+		return 1
+	}))
+	roomTbl.RawSetString("corpses", L.NewFunction(func(L *glua.LState) int {
+		a.mu.RLock()
+		corpses := append([]ScannedEntity(nil), a.watcher.LastRoom().Corpses...)
+		a.mu.RUnlock()
+		L.Push(entitiesToLua(L, corpses))
+		return 1
+	}))
+	roomTbl.RawSetString("tracks", L.NewFunction(func(L *glua.LState) int {
+		a.mu.RLock()
+		t := a.watcher.LastRoom().HuntTracks
+		a.mu.RUnlock()
+		L.Push(glua.LString(t))
+		return 1
+	}))
+	roomTbl.RawSetString("blood", L.NewFunction(func(L *glua.LState) int {
+		a.mu.RLock()
+		b := a.watcher.LastRoom().BloodTrail
+		a.mu.RUnlock()
+		L.Push(glua.LString(b))
+		return 1
+	}))
+	L.SetGlobal("room", roomTbl)
+
+	odoTbl := L.NewTable()
+	odoTbl.RawSetString("xp_per_hour", L.NewFunction(func(L *glua.LState) int {
+		recent := a.odometer.Recent(1)
+		if len(recent) == 0 {
+			L.Push(glua.LNumber(0))
+			return 1
+		}
+		L.Push(glua.LNumber(recent[0].XPPerHour()))
+		return 1
+	}))
+	odoTbl.RawSetString("gold_per_hour", L.NewFunction(func(L *glua.LState) int {
+		recent := a.odometer.Recent(1)
+		if len(recent) == 0 {
+			L.Push(glua.LNumber(0))
+			return 1
+		}
+		L.Push(glua.LNumber(recent[0].GoldPerHour()))
+		return 1
+	}))
+	odoTbl.RawSetString("kills_per_hour", L.NewFunction(func(L *glua.LState) int {
+		recent := a.odometer.Recent(1)
+		if len(recent) == 0 {
+			L.Push(glua.LNumber(0))
+			return 1
+		}
+		L.Push(glua.LNumber(recent[0].KillsPerHour()))
+		return 1
+	}))
+	odoTbl.RawSetString("start", L.NewFunction(func(L *glua.LState) int {
+		mission := L.CheckString(1)
+		st := a.Snapshot()
+		a.odometer.Start(mission, st.XP, st.Gold+st.BankGold)
+		return 0
+	}))
+	odoTbl.RawSetString("reset", L.NewFunction(func(L *glua.LState) int {
+		st := a.Snapshot()
+		a.odometer.Reset(st.AreaName, st.XP, st.Gold+st.BankGold)
+		return 0
+	}))
+	L.SetGlobal("odometer", odoTbl)
+}
+
+func entitiesToLua(L *glua.LState, list []ScannedEntity) *glua.LTable {
+	tbl := L.NewTable()
+	for i, e := range list {
+		row := L.NewTable()
+		row.RawSetString("name", glua.LString(e.Name))
+		row.RawSetString("description", glua.LString(e.Description))
+		row.RawSetString("quantity", glua.LNumber(e.Quantity))
+		row.RawSetString("has_quest", glua.LBool(e.HasQuest))
+		row.RawSetString("fighting", glua.LBool(e.Fighting))
+		tbl.RawSetInt(i+1, row)
+	}
+	return tbl
+}
 
 // ConfigureWorld attaches Kallisti's virtual Wilderness exits and Manhattan A* heuristic
 // onto the shared generic Atlas without polluting core.

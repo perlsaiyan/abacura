@@ -14,6 +14,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	glua "github.com/yuin/gopher-lua"
 
+	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
 )
 
@@ -42,6 +43,9 @@ type Host interface {
 	SetKV(key, val string) error
 	ListSessions() []string
 	SendToSession(sessionName, line string) error
+	World() *atlas.World
+	CurrentRoomContext() string
+	CharLevel() int
 }
 
 // Runtime wraps a sandboxed per-session gopher-lua state with hot-reload and live REPL.
@@ -94,6 +98,15 @@ func openSafeBase(L *glua.LState) int {
 		L.SetGlobal(blocked, glua.LNil)
 	}
 	return 0
+}
+
+// Extend lets a pluggable MUD adapter register additional globals in this VM under lock.
+func (rt *Runtime) Extend(fn func(L *glua.LState)) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.L != nil && fn != nil {
+		fn(rt.L)
+	}
 }
 
 // Close shuts down the watcher and closes the Lua VM.
@@ -687,6 +700,101 @@ func (rt *Runtime) registerAPI() {
 		return 0
 	}))
 	L.SetGlobal("sessions", allTbl)
+
+	// atlas table (shared MUD-agnostic world graph & pathfinder)
+	atlasTbl := L.NewTable()
+	atlasTbl.RawSetString("room_count", L.NewFunction(func(L *glua.LState) int {
+		w := rt.host.World()
+		if w == nil {
+			L.Push(glua.LNumber(0))
+			return 1
+		}
+		L.Push(glua.LNumber(w.RoomCount()))
+		return 1
+	}))
+	atlasTbl.RawSetString("room", L.NewFunction(func(L *glua.LState) int {
+		w := rt.host.World()
+		if w == nil {
+			L.Push(glua.LNil)
+			return 1
+		}
+		vnum := L.OptString(1, rt.host.CurrentRoomContext())
+		if resolved, ok := w.ResolveDestination(vnum); ok {
+			vnum = resolved
+		}
+		r, ok := w.GetRoom(vnum)
+		if !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		tbl := L.NewTable()
+		tbl.RawSetString("vnum", glua.LString(r.Vnum))
+		tbl.RawSetString("name", glua.LString(r.Name))
+		tbl.RawSetString("area", glua.LString(r.AreaName))
+		tbl.RawSetString("terrain", glua.LString(r.Terrain))
+		tbl.RawSetString("bank", glua.LBool(r.Bank))
+		tbl.RawSetString("peaceful", glua.LBool(r.Peaceful))
+		tbl.RawSetString("deathtrap", glua.LBool(r.Deathtrap))
+		exTbl := L.NewTable()
+		for dir, ex := range r.Exits {
+			exTbl.RawSetString(dir, glua.LString(ex.ToVnum))
+		}
+		tbl.RawSetString("exits", exTbl)
+		L.Push(tbl)
+		return 1
+	}))
+	atlasTbl.RawSetString("find_path", L.NewFunction(func(L *glua.LState) int {
+		w := rt.host.World()
+		if w == nil {
+			L.Push(glua.LNil)
+			return 1
+		}
+		destArg := L.CheckString(1)
+		fromVnum := L.OptString(2, rt.host.CurrentRoomContext())
+		destVnum, ok := w.ResolveDestination(destArg)
+		if !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		path, found := w.FindPath(fromVnum, destVnum, atlas.PathOptions{CharLevel: rt.host.CharLevel()})
+		if !found {
+			L.Push(glua.LNil)
+			return 1
+		}
+		tbl := L.NewTable()
+		tbl.RawSetString("to", glua.LString(destVnum))
+		tbl.RawSetString("steps", glua.LNumber(len(path.Steps)))
+		tbl.RawSetString("cost", glua.LNumber(path.TotalCost))
+		tbl.RawSetString("simplified", glua.LString(path.Simplified()))
+		cmdsTbl := L.NewTable()
+		for i, c := range path.Commands() {
+			cmdsTbl.RawSetInt(i+1, glua.LString(c))
+		}
+		tbl.RawSetString("commands", cmdsTbl)
+		L.Push(tbl)
+		return 1
+	}))
+	atlasTbl.RawSetString("search", L.NewFunction(func(L *glua.LState) int {
+		w := rt.host.World()
+		if w == nil {
+			L.Push(L.NewTable())
+			return 1
+		}
+		q := L.CheckString(1)
+		limit := L.OptInt(2, 20)
+		rooms := w.SearchRooms(q, limit)
+		out := L.NewTable()
+		for i, r := range rooms {
+			row := L.NewTable()
+			row.RawSetString("vnum", glua.LString(r.Vnum))
+			row.RawSetString("name", glua.LString(r.Name))
+			row.RawSetString("area", glua.LString(r.AreaName))
+			out.RawSetInt(i+1, row)
+		}
+		L.Push(out)
+		return 1
+	}))
+	L.SetGlobal("atlas", atlasTbl)
 }
 
 // GoToLua recursively converts Go JSON/MSDP values into Lua values.

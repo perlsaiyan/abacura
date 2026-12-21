@@ -22,31 +22,7 @@ func (w *World) RenderTileImage(startVnum string, cellW, cellH, tilePx int) *ima
 	}
 
 	// Cap pixel canvas to a fast, crisp budget so full-screen F8 Kitty/Sixel uploads stay instant (<15ms).
-	const maxCanvasW = 800
-	const maxCanvasH = 560
-
-	// Standard terminal cells are roughly 8x16px (1:2 aspect ratio).
-	pxW := max(tilePx*3, cellW*8)
-	pxH := max(tilePx*3, cellH*16)
-	if pxW > maxCanvasW || pxH > maxCanvasH {
-		// Scale down uniformly while preserving the terminal box's aspect ratio.
-		scaleW := float64(maxCanvasW) / float64(pxW)
-		scaleH := float64(maxCanvasH) / float64(pxH)
-		scale := min(scaleW, scaleH)
-		pxW = max(tilePx*3, int(float64(pxW)*scale))
-		pxH = max(tilePx*3, int(float64(pxH)*scale))
-	}
-
-	gridW := max(3, pxW/tilePx)
-	gridH := max(3, pxH/tilePx)
-	// Ensure odd grid dimensions so startVnum sits dead-center.
-	if gridW%2 == 0 && gridW > 3 {
-		gridW--
-	}
-	if gridH%2 == 0 && gridH > 3 {
-		gridH--
-	}
-
+	gridW, gridH := tileGridDims(cellW, cellH, tilePx)
 	grid := w.BuildBFSGrid(startVnum, gridW, gridH)
 	if len(grid) == 0 {
 		return nil
@@ -343,6 +319,84 @@ func clampU8(v int) uint8 {
 		return 255
 	}
 	return uint8(v)
+}
+
+func tileGridDims(cellW, cellH, tilePx int) (gridW, gridH int) {
+	const maxCanvasW = 800
+	const maxCanvasH = 560
+	if tilePx < 12 {
+		tilePx = 24
+	}
+	if tilePx > 64 {
+		tilePx = 64
+	}
+	pxW := max(tilePx*3, cellW*8)
+	pxH := max(tilePx*3, cellH*16)
+	if pxW > maxCanvasW || pxH > maxCanvasH {
+		scaleW := float64(maxCanvasW) / float64(pxW)
+		scaleH := float64(maxCanvasH) / float64(pxH)
+		scale := min(scaleW, scaleH)
+		pxW = max(tilePx*3, int(float64(pxW)*scale))
+		pxH = max(tilePx*3, int(float64(pxH)*scale))
+	}
+	gridW = max(3, pxW/tilePx)
+	gridH = max(3, pxH/tilePx)
+	if gridW%2 == 0 && gridW > 3 {
+		gridW--
+	}
+	if gridH%2 == 0 && gridH > 3 {
+		gridH--
+	}
+	return gridW, gridH
+}
+
+// RoomAtCell maps a relative mouse click (relCol, relRow) inside a map viewport (cellW x cellH)
+// back to the exact Room under the cursor across all map styles (tiles, 5x3, 3x3, 1x1, wilderness).
+func (w *World) RoomAtCell(startVnum string, cellW, cellH, relCol, relRow int, style MapStyle, tilePx int, wilderness bool) (Room, bool) {
+	if startVnum == "" || cellW <= 0 || cellH <= 0 || relCol < 0 || relRow < 0 || relCol >= cellW || relRow >= cellH {
+		return Room{}, false
+	}
+	if style == "" || style == MapStyleAuto {
+		if wilderness {
+			style = MapStyleWilderness
+		} else {
+			style = MapStyle3x3
+		}
+	}
+
+	var gw, gh, gx, gy int
+	switch style {
+	case MapStyleTiles:
+		gw, gh = tileGridDims(cellW, cellH, tilePx)
+		gx = (relCol * gw) / cellW
+		gy = (relRow * gh) / cellH
+	case MapStyle5x3:
+		gw, gh = cellW/5, cellH/3
+		if gw < 1 || gh < 1 {
+			return w.RoomAtCell(startVnum, cellW, cellH, relCol, relRow, MapStyle3x3, tilePx, wilderness)
+		}
+		gx, gy = relCol/5, relRow/3
+	case MapStyle1x1, MapStyleWilderness:
+		gw, gh = cellW, cellH
+		gx, gy = relCol, relRow
+	default: // 3x3
+		gw, gh = cellW/3, cellH/3
+		if gw < 1 || gh < 1 {
+			gw, gh = cellW, cellH
+			gx, gy = relCol, relRow
+		} else {
+			gx, gy = relCol/3, relRow/3
+		}
+	}
+
+	if gx < 0 || gx >= gw || gy < 0 || gy >= gh {
+		return Room{}, false
+	}
+	grid := w.BuildBFSGrid(startVnum, gw, gh)
+	if gy >= len(grid) || gx >= len(grid[gy]) || grid[gy][gx] == nil {
+		return Room{}, false
+	}
+	return *grid[gy][gx], true
 }
 
 func abs(v int) int {

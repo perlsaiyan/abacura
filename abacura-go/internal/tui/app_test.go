@@ -198,3 +198,45 @@ func TestLayoutPersistenceAndTileMapOverlay(t *testing.T) {
 		t.Fatalf("expected persisted tileZoom=32 & MapStyleTiles, got zoom=%d style=%q", m2.tileZoom, m2.defaultMapStyle)
 	}
 }
+
+func TestTabCompleteClickableTabsAndAIStream(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	mgr.CreateSession("kensho", config.SessionConfig{MUD: "kallisti"})
+	m := NewAppModel(mgr)
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	_ = m.View() // populates tabBoxes
+
+	// 1. Click second tab ("kensho") on row 0.
+	if len(m.tabBoxes) < 2 {
+		t.Fatalf("expected at least 2 tabBoxes, got %d", len(m.tabBoxes))
+	}
+	tb := m.tabBoxes[1]
+	m.Update(tea.MouseClickMsg(tea.Mouse{X: tb.startX + 1, Y: 0, Button: tea.MouseLeft}))
+	if m.activeSession != "kensho" {
+		t.Fatalf("expected clicking tab to switch to kensho, got %q", m.activeSession)
+	}
+
+	// 2. Tab autocomplete `#trav` -> `#travel`.
+	m.input.SetValue("#trav")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.input.Value() != "#travel" {
+		t.Fatalf("expected Tab to complete '#trav' to '#travel', got %q", m.input.Value())
+	}
+
+	// 3. Alt+A toggles direct AI chat input mode + live streaming delta renders in AI drawer.
+	m.Update(tea.KeyPressMsg{Code: 'a', Mod: tea.ModAlt})
+	if !m.aiInput || m.input.Prompt != "AI ❯ " {
+		t.Fatalf("expected Alt+A to enable direct AI chat mode")
+	}
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventAIStreamDelta, Session: "kensho", StreamDelta: "Watch out for the orc!"}})
+	v := m.View()
+	if !strings.Contains(v.Content, "Watch out for the orc!") {
+		t.Fatalf("expected streaming AI delta to appear in AI drawer")
+	}
+}

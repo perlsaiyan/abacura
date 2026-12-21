@@ -306,12 +306,23 @@ func (s *Session) registerAICommands() {
 				}
 
 			default:
-				// Treat full args as a Copilot chat prompt!
+				// Treat full args as a Copilot chat prompt with live streaming deltas into the F5 AI drawer!
 				s.OutputClient("# [AI Copilot] Thinking...")
 				go func() {
 					ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 					defer cancel()
-					reply, err := s.Manager.AI.Chat(ctx, s.Name, trimmed, nil)
+					reply, err := s.Manager.AI.Chat(ctx, s.Name, trimmed, func(delta string) {
+						s.Manager.emitUI(UIEvent{
+							Kind:        UIEventAIStreamDelta,
+							Session:     s.Name,
+							StreamDelta: delta,
+						})
+					})
+					s.Manager.emitUI(UIEvent{
+						Kind:       UIEventAIStreamDelta,
+						Session:    s.Name,
+						StreamDone: true,
+					})
 					if err != nil {
 						s.OutputClient(fmt.Sprintf("# [AI error] %v", err))
 						return

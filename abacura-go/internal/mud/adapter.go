@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"sync"
 
+	glua "github.com/yuin/gopher-lua"
+
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
@@ -80,6 +82,12 @@ type Initializable interface {
 type PanelRenderer interface {
 	RenderLeftPanel(width int) string
 	RenderRightPanel(width int) string
+}
+
+// LuaExtender is an optional interface implemented by MUD adapters that register
+// MUD-specific globals (e.g., Kallisti `room` and `odometer`) into a session's Lua VM.
+type LuaExtender interface {
+	RegisterLua(L *glua.LState)
 }
 
 // Factory constructs a fresh Adapter instance for a session.

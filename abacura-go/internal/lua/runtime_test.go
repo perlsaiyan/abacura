@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
 )
 
@@ -15,17 +16,22 @@ type fakeHost struct {
 	aliases  *automation.AliasManager
 	commands *automation.CommandRegistry
 	tickers  *automation.TickerManager
+	world    *atlas.World
 	sent     []string
 	outputs  []string
 	kv       map[string]string
 }
 
 func newFakeHost() *fakeHost {
+	w := atlas.NewWorld("test", nil)
+	w.UpsertRoom(atlas.Room{Vnum: "100", Name: "Start", Exits: map[string]atlas.Exit{"north": {FromVnum: "100", Direction: "north", ToVnum: "101"}}})
+	w.UpsertRoom(atlas.Room{Vnum: "101", Name: "Goal", Exits: map[string]atlas.Exit{"south": {FromVnum: "101", Direction: "south", ToVnum: "100"}}})
 	return &fakeHost{
 		triggers: automation.NewTriggerManager(),
 		aliases:  automation.NewAliasManager(),
 		commands: automation.NewCommandRegistry(),
 		tickers:  automation.NewTickerManager(),
+		world:    w,
 		kv:       make(map[string]string),
 	}
 }
@@ -53,6 +59,9 @@ func (f *fakeHost) ListSessions() []string                                 { ret
 func (f *fakeHost) SendToSession(sessionName, line string) error           { return nil }
 func (f *fakeHost) GetKV(key string) (string, bool, error)                 { v, ok := f.kv[key]; return v, ok, nil }
 func (f *fakeHost) SetKV(key, val string) error                            { f.kv[key] = val; return nil }
+func (f *fakeHost) World() *atlas.World                                    { return f.world }
+func (f *fakeHost) CurrentRoomContext() string                             { return "100" }
+func (f *fakeHost) CharLevel() int                                         { return 50 }
 
 func TestLuaSandboxREPLAndHotReload(t *testing.T) {
 	h := newFakeHost()
@@ -103,5 +112,13 @@ func TestLuaSandboxREPLAndHotReload(t *testing.T) {
 	h.triggers.Process(&automation.LineContext{Raw: "hello alice", Stripped: "hello alice"})
 	if len(h.sent) != 1 || !strings.Contains(h.sent[0], "bow alice") {
 		t.Fatalf("expected updated trigger to send 'bow alice', got %v", h.sent)
+	}
+
+	// Verify atlas Lua bindings (room_count, room, find_path).
+	if cnt, err := rt.Eval(`atlas.room_count()`); err != nil || cnt != "2" {
+		t.Fatalf("atlas.room_count() = (%q, %v), want (2, nil)", cnt, err)
+	}
+	if p, err := rt.Eval(`atlas.find_path("101").simplified`); err != nil || p != "n" {
+		t.Fatalf("atlas.find_path('101').simplified = (%q, %v), want ('n', nil)", p, err)
 	}
 }

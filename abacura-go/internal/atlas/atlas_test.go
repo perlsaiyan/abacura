@@ -101,6 +101,14 @@ func TestRenderTileImage(t *testing.T) {
 	if img == nil || img.Bounds().Dx() < 72 || img.Bounds().Dy() < 72 {
 		t.Fatalf("unexpected tile image bounds: %v", img)
 	}
+
+	// Verify RoomAtCell resolves center click back to room 55 in both tiles and 3x3 modes!
+	if r, ok := w.RoomAtCell("55", 26, 12, 13, 6, MapStyleTiles, 24, false); !ok || r.Vnum != "55" {
+		t.Fatalf("RoomAtCell(tiles center) = (%q, %v), want (55, true)", r.Vnum, ok)
+	}
+	if r, ok := w.RoomAtCell("55", 27, 15, 13, 7, MapStyle3x3, 24, false); !ok || r.Vnum != "55" {
+		t.Fatalf("RoomAtCell(3x3 center) = (%q, %v), want (55, true)", r.Vnum, ok)
+	}
 }
 
 func BenchmarkRenderTileImage(b *testing.B) {

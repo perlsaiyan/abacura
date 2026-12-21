@@ -39,6 +39,7 @@ const (
 	UIEventMapStyle
 	UIEventTileZoom
 	UIEventAIDrawer
+	UIEventAIStreamDelta
 	UIEventAIPending
 	UIEventImage
 	UIEventQuit
@@ -59,6 +60,8 @@ type UIEvent struct {
 	MapStyle      atlas.MapStyle
 	TileZoom      int
 	DrawerEntries []ai.CopilotEntry
+	StreamDelta   string
+	StreamDone    bool
 	PendingAI     []ai.PendingAction
 	ImagePath     string
 }
@@ -375,6 +378,9 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 	}
 
 	s.Lua = lua.NewRuntime(s)
+	if ext, ok := s.Adapter.(mud.LuaExtender); ok {
+		s.Lua.Extend(ext.RegisterLua)
+	}
 	s.registerBuiltinCommands()
 	s.registerAICommands()
 	if initer, ok := s.Adapter.(mud.Initializable); ok {
@@ -962,6 +968,105 @@ func (s *Session) Vitals() mud.GenericVitals {
 
 func (s *Session) CurrentRoomContext() string {
 	return s.Vitals().RoomVnum
+}
+
+func (s *Session) CharLevel() int {
+	return s.Vitals().Level
+}
+
+// CompleteInput returns sorted tab-completion candidates for the current input line:
+// #commands, #session/<session> names, aliases, and Atlas location bookmarks for #travel/#goto/#room.
+func (s *Session) CompleteInput(line string) []string {
+	cmdChar := s.Config.CommandChar
+	if cmdChar == "" {
+		cmdChar = "#"
+	}
+	trimmed := strings.TrimLeft(line, " \t")
+	if trimmed == "" {
+		return nil
+	}
+
+	var candidates []string
+	seen := make(map[string]struct{})
+	add := func(cand string) {
+		if _, ok := seen[cand]; ok {
+			return
+		}
+		seen[cand] = struct{}{}
+		candidates = append(candidates, cand)
+	}
+
+	lower := strings.ToLower(trimmed)
+
+	// Second-token completion for `#session <name>`, `#connect <name>`, `#travel/#goto/#room <dest>`.
+	if strings.HasPrefix(trimmed, cmdChar) && strings.Contains(trimmed, " ") {
+		cmdWord, rest, _ := strings.Cut(trimmed[len(cmdChar):], " ")
+		argPrefix := strings.ToLower(strings.TrimSpace(rest))
+		switch strings.ToLower(cmdWord) {
+		case "session":
+			for _, name := range s.Manager.SessionNames() {
+				if strings.HasPrefix(strings.ToLower(name), argPrefix) {
+					add(cmdChar + cmdWord + " " + name)
+				}
+			}
+		case "connect":
+			s.Manager.Config.Session("") // ensure initialized
+			for name := range s.Manager.Config.Sessions {
+				if strings.HasPrefix(strings.ToLower(name), argPrefix) {
+					add(cmdChar + cmdWord + " " + name)
+				}
+			}
+		case "travel", "goto", "room":
+			if s.world != nil {
+				for _, loc := range s.world.ListLocations() {
+					full := loc.Category + "." + loc.Name
+					if strings.HasPrefix(strings.ToLower(full), argPrefix) || strings.HasPrefix(strings.ToLower(loc.Name), argPrefix) {
+						add(cmdChar + cmdWord + " " + full)
+					}
+				}
+			}
+		case "ai":
+			for _, sub := range []string{"status", "mode read-only", "mode confirm", "mode autonomous", "digest comms", "author ", "agent start ", "agent stop", "approve", "deny", "kill"} {
+				if strings.HasPrefix(sub, argPrefix) {
+					add(cmdChar + "ai " + sub)
+				}
+			}
+		case "map":
+			for _, sub := range []string{"tiles", "auto", "3x3", "5x3", "1x1", "wilderness", "zoom 16", "zoom 24", "zoom 32"} {
+				if strings.HasPrefix(sub, argPrefix) {
+					add(cmdChar + "map " + sub)
+				}
+			}
+		}
+		sort.Strings(candidates)
+		return candidates
+	}
+
+	// First-token completion: #commands & #<session> shortcuts.
+	if strings.HasPrefix(trimmed, cmdChar) {
+		prefix := strings.ToLower(trimmed[len(cmdChar):])
+		for _, c := range s.Commands.List() {
+			if strings.HasPrefix(strings.ToLower(c.Name), prefix) {
+				add(cmdChar + c.Name)
+			}
+		}
+		for _, name := range s.Manager.SessionNames() {
+			if strings.HasPrefix(strings.ToLower(name), prefix) {
+				add(cmdChar + name + " ")
+			}
+		}
+		sort.Strings(candidates)
+		return candidates
+	}
+
+	// Alias completion for non-command words.
+	for _, a := range s.Aliases.List() {
+		if strings.HasPrefix(strings.ToLower(a.Name), lower) {
+			add(a.Name)
+		}
+	}
+	sort.Strings(candidates)
+	return candidates
 }
 
 // World returns the shared Atlas graph for this session's MUD.
