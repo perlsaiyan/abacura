@@ -131,6 +131,7 @@ type AppModel struct {
 	showComms        bool
 	showAIDrawer     bool
 	showBigMap       bool
+	settingsModal    *SettingsModal
 
 	// Draggable sidebar widths & map height (persisted to SQLite kv_state).
 	leftWidth       int
@@ -167,7 +168,7 @@ type AppModel struct {
 func NewAppModel(mgr *engine.Manager) *AppModel {
 	ti := textinput.New()
 	ti.Prompt = "❯ "
-	ti.Placeholder = "Type command or #help (drag sidebar borders | F5 AI | F6 split | F8 map | Ctrl+X AI kill | Ctrl+C quit)"
+	ti.Placeholder = "Type command or #help (F9 Setup | F5 AI | F6 Split | F8 Map | Ctrl+X AI Kill | Ctrl+C Quit)"
 	ti.Focus()
 
 	m := &AppModel{
@@ -304,9 +305,38 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleEngineEvent(msg.Event)
 
 	case tea.KeyPressMsg:
+		if m.settingsModal != nil {
+			closed, connectName, cmd := m.settingsModal.Update(msg)
+			if closed {
+				m.settingsModal = nil
+				m.gfxProtocol = graphics.DetectProtocol(m.mgr.Config.Global.GraphicsProtocol)
+				m.relayout()
+			}
+			if connectName != "" {
+				return m, func() tea.Msg {
+					_, _ = m.mgr.Connect(connectName, "", 0, false)
+					return nil
+				}
+			}
+			return m, cmd
+		}
 		return m.handleKey(msg)
 
 	case tea.MouseClickMsg:
+		if m.settingsModal != nil {
+			closed, connectName, cmd := m.settingsModal.Update(msg)
+			if closed {
+				m.settingsModal = nil
+				m.relayout()
+			}
+			if connectName != "" {
+				return m, func() tea.Msg {
+					_, _ = m.mgr.Connect(connectName, "", 0, false)
+					return nil
+				}
+			}
+			return m, cmd
+		}
 		return m.handleMouseClick(msg)
 
 	case tea.MouseMotionMsg:
@@ -614,6 +644,10 @@ func (m *AppModel) handleEngineEvent(ev engine.UIEvent) (tea.Model, tea.Cmd) {
 			m.previewPath = ev.ImagePath
 		}
 
+	case engine.UIEventOpenSetup:
+		m.settingsModal = NewSettingsModal(m.mgr, m.styles)
+		return m, nil
+
 	case engine.UIEventPasswordMode:
 		sv := m.ensureView(ev.Session)
 		sv.passwordMode = ev.PasswordOn
@@ -766,6 +800,10 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case "f8":
 		m.showBigMap = !m.showBigMap
+		return m, nil
+
+	case "f9":
+		m.settingsModal = NewSettingsModal(m.mgr, m.styles)
 		return m, nil
 
 	case "alt+s":
@@ -1036,6 +1074,10 @@ func (m *AppModel) View() tea.View {
 		return v
 	}
 
+	if m.settingsModal != nil {
+		return m.settingsModal.View(m.width, m.height)
+	}
+
 	if m.showBigMap {
 		return m.renderBigMapModal()
 	}
@@ -1206,7 +1248,7 @@ func (m *AppModel) renderTabBar() string {
 		curX += w + 1
 		tabs = append(tabs, rendered)
 	}
-	rightHints := m.styles.Muted.Render(" F2:L F3:R F4:Comms F5:AI F6:Split F8:Map Ctrl+X:KillAI ")
+	rightHints := m.styles.Muted.Render(" F2:L F3:R F5:AI F6:Split F8:Map F9:Setup Ctrl+X:KillAI ")
 	left := strings.Join(tabs, " ")
 	leftW := lipgloss.Width(left)
 	rightW := lipgloss.Width(rightHints)

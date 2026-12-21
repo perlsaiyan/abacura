@@ -42,6 +42,7 @@ const (
 	UIEventAIStreamDelta
 	UIEventAIPending
 	UIEventImage
+	UIEventOpenSetup
 	UIEventQuit
 )
 
@@ -501,6 +502,19 @@ func (m *Manager) SessionNames() []string {
 	out := make([]string, len(m.order))
 	copy(out, m.order)
 	return out
+}
+
+// ReloadAI rebuilds the AI provider router from current Config (hot-reloaded after F9 Settings save).
+func (m *Manager) ReloadAI() {
+	if m.AI == nil {
+		return
+	}
+	m.AI.Router = ai.NewRouter(m.Config.AI)
+}
+
+// OpenSetup notifies the TUI to open the interactive F9 Settings & Session Manager modal.
+func (m *Manager) OpenSetup() {
+	m.emitUI(UIEvent{Kind: UIEventOpenSetup})
 }
 
 // SaveLayout stores serialized UI layout state (sidebar widths, map height, zoom) in SQLite kv_state.
@@ -1618,6 +1632,23 @@ func (s *Session) registerBuiltinCommands() {
 			default:
 				return fmt.Errorf("usage: #map <auto|tiles|5x3|3x3|1x1|wilderness> | #map zoom <16|24|32|40>")
 			}
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "setup",
+		Description: "Open interactive Settings & Session Manager UI (also F9)",
+		Handler: func(_ string) error {
+			s.Manager.OpenSetup()
+			return nil
+		},
+	})
+	s.Commands.Register(&automation.Command{
+		Name:        "config",
+		Description: "Open interactive Settings & Session Manager UI (alias for #setup)",
+		Handler: func(_ string) error {
+			s.Manager.OpenSetup()
+			return nil
 		},
 	})
 

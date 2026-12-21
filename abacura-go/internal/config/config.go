@@ -206,6 +206,59 @@ func (c *Config) SaveSession(name string, sc SessionConfig) error {
 	return c.Save()
 }
 
+// DeleteSession removes a named session from config and persists config.toml.
+func (c *Config) DeleteSession(name string) error {
+	c.mu.Lock()
+	delete(c.Sessions, name)
+	c.mu.Unlock()
+	return c.Save()
+}
+
+// DotEnvPath returns the sibling `.env` path next to config.toml (0600 secrets file).
+func (c *Config) DotEnvPath() string {
+	return filepath.Join(filepath.Dir(c.FilePath), ".env")
+}
+
+// SaveSecret updates or appends KEY=VALUE in the sibling `.env` file (chmod 0600)
+// and updates the current process environment immediately.
+func (c *Config) SaveSecret(key, value string) error {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return fmt.Errorf("empty secret key")
+	}
+	envPath := c.DotEnvPath()
+	if err := os.MkdirAll(filepath.Dir(envPath), 0o700); err != nil {
+		return err
+	}
+
+	var lines []string
+	if raw, err := os.ReadFile(envPath); err == nil {
+		lines = strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	}
+
+	// Quote value safely if it contains spaces or special chars.
+	escaped := strings.ReplaceAll(value, `"`, `\"`)
+	entry := fmt.Sprintf(`%s="%s"`, key, escaped)
+	replaced := false
+	for i, line := range lines {
+		t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "export "))
+		if k, _, ok := strings.Cut(t, "="); ok && strings.TrimSpace(k) == key {
+			lines[i] = entry
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		lines = append(lines, entry)
+	}
+
+	out := strings.Join(lines, "\n") + "\n"
+	if err := os.WriteFile(envPath, []byte(out), 0o600); err != nil {
+		return err
+	}
+	return os.Setenv(key, value)
+}
+
 func loadDotEnv(path string) {
 	raw, err := os.ReadFile(path)
 	if err != nil {

@@ -81,9 +81,12 @@ func main() {
 	}
 
 	if nullSes, ok := mgr.Session("null"); ok {
-		msg := fmt.Sprintf("Abacura Go v%s — type #help, #connect <name> <host> <port>, #ai <prompt>, or ## <lua>", version)
+		msg := fmt.Sprintf("Abacura Go v%s — press F9 (or type #setup) to manage sessions/AI, or #help for commands", version)
 		if mcpSrv != nil {
 			msg += fmt.Sprintf("\n# Local MCP server listening on %s", mcpSrv.URL())
+		}
+		if len(cfg.Sessions) == 0 {
+			msg += "\n# Tip: No sessions configured yet — press F9 to add one and connect in seconds!"
 		}
 		nullSes.OutputClient(msg)
 	}

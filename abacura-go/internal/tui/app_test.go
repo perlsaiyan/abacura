@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -238,5 +240,68 @@ func TestTabCompleteClickableTabsAndAIStream(t *testing.T) {
 	v := m.View()
 	if !strings.Contains(v.Content, "Watch out for the orc!") {
 		t.Fatalf("expected streaming AI delta to appear in AI drawer")
+	}
+}
+
+func TestSettingsModalSavesSessionAndSecretsCleanly(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.FilePath = filepath.Join(dir, "config.toml")
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	m := NewAppModel(mgr)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	// Open F9 Settings modal.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF9})
+	if m.settingsModal == nil {
+		t.Fatalf("expected F9 to open SettingsModal")
+	}
+
+	// Fill out a brand-new session + password and press Ctrl+S.
+	m.settingsModal.setFieldText("name", "hero")
+	m.settingsModal.setFieldText("host", "kallistimud.com")
+	m.settingsModal.setFieldText("port", "4000")
+	m.settingsModal.setFieldText("account", "myacct")
+	m.settingsModal.setFieldText("character", "hero")
+	m.settingsModal.setFieldText("password", "super-secret-pw")
+	m.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+
+	// Verify saved to config.toml WITHOUT plaintext password, and secret stored in .env (0600).
+	rawCfg, err := os.ReadFile(cfg.FilePath)
+	if err != nil {
+		t.Fatalf("expected config.toml written: %v", err)
+	}
+	if strings.Contains(string(rawCfg), "super-secret-pw") {
+		t.Fatalf("plaintext password leaked into config.toml!")
+	}
+	if !strings.Contains(string(rawCfg), "myacct") {
+		t.Fatalf("expected saved session account in config.toml:\n%s", string(rawCfg))
+	}
+	rawEnv, err := os.ReadFile(cfg.DotEnvPath())
+	if err != nil || !strings.Contains(string(rawEnv), "ABACURA_HERO_PASSWORD") {
+		t.Fatalf("expected password stored in .env, err=%v content=%q", err, string(rawEnv))
+	}
+
+	// Switch to Tab 2 (AI & MCP), save provider, verify Router hot-reloaded live!
+	m.Update(tea.KeyPressMsg{Code: '2', Mod: tea.ModAlt})
+	m.settingsModal.setFieldText("ai_model", "claude-sonnet-4-20250514")
+	m.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	if len(mgr.AI.Router.ProviderNames()) == 0 {
+		t.Fatalf("expected AI router hot-reloaded with configured provider")
+	}
+
+	// Verify rendered view fits inside terminal bounds and Esc closes cleanly.
+	v := m.View()
+	if h := lipgloss.Height(v.Content); h > 36 {
+		t.Errorf("Settings modal overflowed height: got %d > 36", h)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.settingsModal != nil {
+		t.Fatalf("expected Esc to close SettingsModal")
 	}
 }
