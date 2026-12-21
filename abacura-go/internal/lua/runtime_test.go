@@ -52,6 +52,7 @@ func (f *fakeHost) RemoveTickersBySource(source string) int                { ret
 func (f *fakeHost) SubscribeEvent(eventType, source string, fn func(any))  {}
 func (f *fakeHost) UnsubscribeEventsBySource(source string) int            { return 0 }
 func (f *fakeHost) EnqueueTask(t automation.Task) uint64                   { return 1 }
+func (f *fakeHost) EnqueueChain(tasks ...automation.Task) []uint64         { return make([]uint64, len(tasks)) }
 func (f *fakeHost) FlushQueue(q string) int                                { return 0 }
 func (f *fakeHost) RemoveQueuedCmd(cmd string) int                         { return 0 }
 func (f *fakeHost) QueueLen() int                                          { return 0 }

@@ -36,6 +36,7 @@ type Host interface {
 	SubscribeEvent(eventType, source string, fn func(payload any))
 	UnsubscribeEventsBySource(source string) int
 	EnqueueTask(t automation.Task) uint64
+	EnqueueChain(tasks ...automation.Task) []uint64
 	FlushQueue(queueName string) int
 	RemoveQueuedCmd(cmd string) int
 	QueueLen() int
@@ -631,9 +632,62 @@ func (rt *Runtime) registerAPI() {
 			if v, ok := opts.RawGetString("exclusive").(glua.LBool); ok {
 				task.Exclusive = bool(v)
 			}
+			if v, ok := opts.RawGetString("max_queue").(glua.LNumber); ok {
+				task.MaxServerQueue = int(v)
+			}
 		}
 		id := rt.host.EnqueueTask(task)
 		L.Push(glua.LNumber(id))
+		return 1
+	}))
+	qTbl.RawSetString("add_chain", L.NewFunction(func(L *glua.LState) int {
+		arr := L.CheckTable(1)
+		n := arr.MaxN()
+		tasks := make([]automation.Task, 0, n)
+		for i := 1; i <= n; i++ {
+			elem := arr.RawGetInt(i)
+			task := automation.Task{
+				Queue:    "any",
+				Priority: automation.DefaultQueuePriority,
+				Duration: 0,
+				Tag:      "lua",
+			}
+			switch tv := elem.(type) {
+			case glua.LString:
+				task.Cmd = string(tv)
+			case *glua.LTable:
+				if v := tv.RawGetString("cmd"); v != glua.LNil {
+					task.Cmd = v.String()
+				}
+				if v := tv.RawGetString("q"); v != glua.LNil {
+					task.Queue = v.String()
+				}
+				if v, ok := tv.RawGetString("priority").(glua.LNumber); ok {
+					task.Priority = int(v)
+				}
+				if v, ok := tv.RawGetString("dur").(glua.LNumber); ok {
+					task.Duration = time.Duration(float64(v) * float64(time.Second))
+				}
+				if v, ok := tv.RawGetString("delay").(glua.LNumber); ok {
+					task.Delay = time.Duration(float64(v) * float64(time.Second))
+				}
+				if v, ok := tv.RawGetString("exclusive").(glua.LBool); ok {
+					task.Exclusive = bool(v)
+				}
+				if v, ok := tv.RawGetString("max_queue").(glua.LNumber); ok {
+					task.MaxServerQueue = int(v)
+				}
+			}
+			if strings.TrimSpace(task.Cmd) != "" {
+				tasks = append(tasks, task)
+			}
+		}
+		ids := rt.host.EnqueueChain(tasks...)
+		out := L.NewTable()
+		for i, id := range ids {
+			out.RawSetInt(i+1, glua.LNumber(id))
+		}
+		L.Push(out)
 		return 1
 	}))
 	qTbl.RawSetString("flush", L.NewFunction(func(L *glua.LState) int {

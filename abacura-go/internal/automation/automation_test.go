@@ -92,3 +92,30 @@ func TestTaskQueuePriorityChainAndFlushByTag(t *testing.T) {
 		t.Fatalf("executed = %v, want %v", executed, want)
 	}
 }
+
+func TestTaskQueueServerQueueGateAndRemoveByCmd(t *testing.T) {
+	var executed []string
+	tq := NewTaskQueue(func(cmd, tag string) {
+		executed = append(executed, cmd)
+	}, nil)
+
+	srvQ := 2
+	tq.SetServerQueueFunc(func() int { return srvQ })
+
+	tq.Add(Task{Cmd: "icestorm", Queue: "combat", MaxServerQueue: 1, Duration: 0})
+	tq.Add(Task{Cmd: "valmeyjar", Queue: "NCO", Duration: 0})
+	tq.RemoveByCmd("VALMEYJAR")
+
+	// Server queue is 2 >= 1, so icestorm must wait.
+	tq.Step(time.Now())
+	if len(executed) != 0 {
+		t.Fatalf("expected 0 executed while server queue >= 1, got %v", executed)
+	}
+
+	// Drain server queue to 0: icestorm should execute now, valmeyjar was removed.
+	srvQ = 0
+	tq.Step(time.Now())
+	if !reflect.DeepEqual(executed, []string{"icestorm"}) {
+		t.Fatalf("executed = %v, want [icestorm]", executed)
+	}
+}

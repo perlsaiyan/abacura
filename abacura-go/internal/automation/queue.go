@@ -36,9 +36,10 @@ type Task struct {
 	Priority    int
 	Duration    time.Duration
 	Delay       time.Duration
-	Timeout     time.Duration
-	Exclusive   bool
-	QueuedAt    time.Time
+	Timeout        time.Duration
+	Exclusive      bool
+	MaxServerQueue int // if > 0, wait until server-side command queue depth < MaxServerQueue
+	QueuedAt       time.Time
 	InsertCheck func() bool
 	WaitPrior   *Task
 	Inserted    bool
@@ -75,6 +76,7 @@ type TaskQueue struct {
 	queues          map[string]QueuePolicy
 	tasks           []*Task
 	nextCommandTime time.Time
+	serverQueueFn   func() int
 	inserter        func(cmd string, tag string)
 	onChange        func(TaskSnapshot)
 	wakeup          chan struct{}
@@ -293,6 +295,15 @@ func (tq *TaskQueue) RemoveByCmd(cmd string) int {
 	return removed
 }
 
+// SetServerQueueFunc registers a callback returning the server-side command queue depth
+// (e.g. Kallisti's MSDP QUEUE variable) so tasks with MaxServerQueue never overflow server lag queues.
+func (tq *TaskQueue) SetServerQueueFunc(fn func() int) {
+	tq.mu.Lock()
+	tq.serverQueueFn = fn
+	tq.mu.Unlock()
+	tq.Notify()
+}
+
 // SetQueueCheck attaches an InsertCheck predicate to a named queue (e.g. non-combat check on "nco").
 func (tq *TaskQueue) SetQueueCheck(queueName string, fn func() bool) {
 	lower := strings.ToLower(queueName)
@@ -372,7 +383,7 @@ func (tq *TaskQueue) Step(now time.Time) time.Duration {
 }
 
 func (tq *TaskQueue) queuePriorityLocked(name string) QueuePolicy {
-	if qp, ok := tq.queues[name]; ok {
+	if qp, ok := tq.queues[strings.ToLower(name)]; ok {
 		return qp
 	}
 	return QueuePolicy{Name: name, Priority: DefaultQueuePriority}
@@ -393,8 +404,15 @@ func (tq *TaskQueue) sortLocked() {
 }
 
 func (tq *TaskQueue) findNextReadyLocked(now time.Time) int {
+	srvQ := 0
+	if tq.serverQueueFn != nil {
+		srvQ = tq.serverQueueFn()
+	}
 	for i, t := range tq.tasks {
 		if t.RemainingDelay(now) > 0 {
+			continue
+		}
+		if t.MaxServerQueue > 0 && srvQ >= t.MaxServerQueue {
 			continue
 		}
 		if !tq.queuePriorityLocked(t.Queue).canInsert() {

@@ -49,6 +49,8 @@ type State struct {
 	Alignment       int
 	Position        string
 	Stance          string
+	ShapechangeForm string
+	Breathweapon    string
 	Str, Int, Wis   int
 	Dex, Con, Luk   int
 	AC              int
@@ -263,6 +265,46 @@ func (a *Adapter) RegisterLua(L *glua.LState) {
 		L.Push(glua.LString(a.Snapshot().Stance))
 		return 1
 	}))
+	charTbl.RawSetString("alignment", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LNumber(a.Snapshot().Alignment))
+		return 1
+	}))
+	charTbl.RawSetString("gold", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LNumber(a.Snapshot().Gold))
+		return 1
+	}))
+	charTbl.RawSetString("bank_gold", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LNumber(a.Snapshot().BankGold))
+		return 1
+	}))
+	charTbl.RawSetString("mount", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().MountName))
+		return 1
+	}))
+	charTbl.RawSetString("mud_queue", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LNumber(a.Snapshot().MudQueue))
+		return 1
+	}))
+	charTbl.RawSetString("wield", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().Wield))
+		return 1
+	}))
+	charTbl.RawSetString("hold", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().Hold))
+		return 1
+	}))
+	charTbl.RawSetString("quickdraw", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().Quick))
+		return 1
+	}))
+	charTbl.RawSetString("shapechange_form", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().ShapechangeForm))
+		return 1
+	}))
+	charTbl.RawSetString("breathweapon", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LString(a.Snapshot().Breathweapon))
+		return 1
+	}))
 	charTbl.RawSetString("in_combat", L.NewFunction(func(L *glua.LState) int {
 		st := a.Snapshot()
 		L.Push(glua.LBool(st.Opponent != "" || st.OpponentNum > 0))
@@ -270,6 +312,10 @@ func (a *Adapter) RegisterLua(L *glua.LState) {
 	}))
 	charTbl.RawSetString("opponent", L.NewFunction(func(L *glua.LState) int {
 		L.Push(glua.LString(a.Snapshot().Opponent))
+		return 1
+	}))
+	charTbl.RawSetString("opponent_number", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LNumber(a.Snapshot().OpponentNum))
 		return 1
 	}))
 	charTbl.RawSetString("hp", L.NewFunction(func(L *glua.LState) int { L.Push(glua.LNumber(a.Snapshot().HP)); return 1 }))
@@ -311,6 +357,25 @@ func (a *Adapter) RegisterLua(L *glua.LState) {
 			}
 		}
 		L.Push(glua.LNumber(cnt))
+		return 1
+	}))
+	charTbl.RawSetString("group", L.NewFunction(func(L *glua.LState) int {
+		st := a.Snapshot()
+		tbl := L.NewTable()
+		for i, gm := range st.Group {
+			row := L.NewTable()
+			row.RawSetString("name", glua.LString(gm.Name))
+			row.RawSetString("class", glua.LString(gm.Class))
+			row.RawSetString("level", glua.LNumber(gm.Level))
+			row.RawSetString("hp", glua.LNumber(gm.Health))
+			row.RawSetString("mp", glua.LNumber(gm.Mana))
+			row.RawSetString("sp", glua.LNumber(gm.Stamina))
+			row.RawSetString("flags", glua.LString(gm.Flags))
+			row.RawSetString("is_leader", glua.LBool(gm.IsLeader))
+			row.RawSetString("with_leader", glua.LBool(gm.WithLeader))
+			tbl.RawSetInt(i+1, row)
+		}
+		L.Push(tbl)
 		return 1
 	}))
 	L.SetGlobal("char", charTbl)
@@ -788,6 +853,12 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			}
 			if n, ok := intField(m, "thirst"); ok {
 				a.state.Thirst = n
+			}
+			if s, ok := strField(m, "shapechange_form"); ok {
+				a.state.ShapechangeForm = s
+			}
+			if s, ok := strField(m, "breathweapon"); ok {
+				a.state.Breathweapon = s
 			}
 		}
 	case "Char.Worth":

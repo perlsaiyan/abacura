@@ -303,6 +303,13 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 	)
 	s.Queue.SetQueueCheck("nco", func() bool { return !s.Vitals().InCombat })
 	s.Queue.SetQueueCheck("combat", func() bool { return s.Vitals().InCombat })
+	s.Queue.SetServerQueueFunc(func() int {
+		if v, ok := s.MSDP.Value("QUEUE"); ok {
+			n, _ := strconv.Atoi(fmt.Sprint(v))
+			return n
+		}
+		return 0
+	})
 
 	s.GMCP = protocol.NewGMCPHandler("Abacura", "2.0.0", sc.GMCPPackages,
 		func(msg protocol.GMCPMessage) {
@@ -311,6 +318,9 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 			}
 			if s.Adapter != nil {
 				s.Adapter.OnGMCP(msg.Package, msg.Raw, msg.Value)
+			}
+			if msg.Package == "Char.Combat" || msg.Package == "Char.Status" {
+				s.Queue.Notify()
 			}
 			s.dispatchEvent("gmcp", map[string]any{"package": msg.Package, "value": msg.Value})
 			s.dispatchEvent("gmcp."+msg.Package, msg.Value)
@@ -349,6 +359,9 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 		}
 		if s.Adapter != nil {
 			s.Adapter.OnMSDP(msg.Variable, msg.Value)
+		}
+		if strings.EqualFold(msg.Variable, "QUEUE") || strings.EqualFold(msg.Variable, "OPPONENT_NAME") || strings.EqualFold(msg.Variable, "OPPONENT_NUMBER") {
+			s.Queue.Notify()
 		}
 		s.dispatchEvent("msdp", map[string]any{"variable": msg.Variable, "value": msg.Value, "old": msg.OldValue})
 		s.dispatchEvent("msdp."+msg.Variable, msg.Value)
@@ -1210,6 +1223,7 @@ func (s *Session) RemoveCommandsBySource(src string) int           { return s.Co
 func (s *Session) AddTicker(t *automation.Ticker) string           { return s.Tickers.Add(t) }
 func (s *Session) RemoveTickersBySource(src string) int            { return s.Tickers.RemoveBySource(src) }
 func (s *Session) EnqueueTask(t automation.Task) uint64            { return s.Queue.Add(t) }
+func (s *Session) EnqueueChain(tasks ...automation.Task) []uint64  { return s.Queue.AddChain(tasks...) }
 func (s *Session) FlushQueue(q string) int                         { return s.Queue.Flush(q) }
 func (s *Session) RemoveQueuedCmd(cmd string) int                  { return s.Queue.RemoveByCmd(cmd) }
 func (s *Session) QueueLen() int                                   { return len(s.Queue.Snapshot().Tasks) }
