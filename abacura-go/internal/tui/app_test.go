@@ -315,3 +315,44 @@ func TestSettingsModalSavesSessionAndSecretsCleanly(t *testing.T) {
 		t.Fatalf("expected Esc to close SettingsModal")
 	}
 }
+
+func TestTileOverlayAntiScrollAndHeightClamp(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	ses := mgr.CreateSession("lok", config.SessionConfig{MUD: "kallisti"})
+	ses.World().UpsertRoom(atlas.Room{MUD: "kallisti", Vnum: "3001", Name: "The Temple Of Midgaard", Terrain: "City"})
+
+	m := NewAppModel(mgr)
+	m.Update(tea.WindowSizeMsg{Width: 130, Height: 40})
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventSessionSwitch, Session: "lok"}})
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventStateChange, Session: "lok", Connected: true, Vitals: mud.GenericVitals{RoomVnum: "3001", RoomName: "The Temple Of Midgaard"}}})
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventMapStyle, Session: "lok", MapStyle: atlas.MapStyleTiles}})
+
+	// Feed 30 identical blank-ish lines into the center scroll pane so without anti-scroll
+	// row stamping, ultraviolet's hard-scroll optimizer would match rows and shift Sixel/iTerm2 overlays.
+	for i := 0; i < 30; i++ {
+		m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventLine, Session: "lok", Raw: "same line"}})
+	}
+
+	v := m.View()
+	lines := strings.Split(v.Content, "\n")
+	if len(lines) > 40 {
+		t.Fatalf("expected View height <= 40, got %d", len(lines))
+	}
+	if len(v.Images) != 1 {
+		t.Fatalf("expected 1 tile image overlay, got %d", len(v.Images))
+	}
+	img := v.Images[0]
+	seen := make(map[string]int)
+	for y := img.Y; y < img.Y+img.Height && y < len(lines); y++ {
+		if prev, dup := seen[lines[y]]; dup {
+			t.Fatalf("row %d duplicates row %d in tile-overlay region (would trigger hard-scroll bleed!)", y, prev)
+		}
+		seen[lines[y]] = y
+	}
+}

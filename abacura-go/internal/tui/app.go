@@ -1143,12 +1143,21 @@ func (m *AppModel) View() tea.View {
 	}
 
 	var rowParts []string
+	hasTileOverlay := rightW > 0 && m.ensureView(m.activeSession).mapStyle == atlas.MapStyleTiles
 	if leftW > 0 {
-		rowParts = append(rowParts, m.renderLeftSidebar(leftW, bodyH))
+		leftPane := m.renderLeftSidebar(leftW, bodyH)
+		if hasTileOverlay {
+			leftPane = stampAntiScrollPadding(leftPane, true)
+		}
+		rowParts = append(rowParts, leftPane)
 	}
 	rowParts = append(rowParts, m.renderCenterOutput(centerW, bodyH))
 	if rightW > 0 {
-		rowParts = append(rowParts, m.renderRightSidebar(rightW, bodyH))
+		rightPane := m.renderRightSidebar(rightW, bodyH)
+		if hasTileOverlay {
+			rightPane = stampAntiScrollPadding(rightPane, false)
+		}
+		rowParts = append(rowParts, rightPane)
 	}
 	if aiW > 0 {
 		rowParts = append(rowParts, m.renderAIDrawer(aiW, bodyH))
@@ -1161,7 +1170,7 @@ func (m *AppModel) View() tea.View {
 	sections = append(sections, m.renderStatusBar())
 	sections = append(sections, m.styles.InputBox.Width(m.width).MaxHeight(2).Render(m.input.View()))
 
-	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
+	content := clampLines(lipgloss.JoinVertical(lipgloss.Left, sections...), m.height)
 	v := tea.NewView(content)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
@@ -1616,4 +1625,67 @@ func makeMapDivider(width int) string {
 	side := (width - len(label)) / 2
 	right := width - len(label) - side
 	return strings.Repeat("─", side) + label + strings.Repeat("─", right)
+}
+
+var antiScrollBlanks = [3]string{" ", "\u00a0", "\u2800"}
+
+// stampAntiScrollPadding replaces the invisible 1-cell left/right padding spaces inside a
+// bordered sidebar with row-unique blank Unicode spaces ({SPACE, NBSP, BRAILLE BLANK}).
+// Because ultraviolet's hard-scroll optimizer hashes cell text per row, stamping unique
+// blank cells outside the tea.Image box prevents CSI S / DeleteLine hardware scrolling
+// from shifting or slicing Sixel/iTerm2/Kitty map overlays when the center MUD pane scrolls.
+func stampAntiScrollPadding(pane string, highDigits bool) string {
+	lines := strings.Split(pane, "\n")
+	for i, line := range lines {
+		if i == 0 || i == len(lines)-1 {
+			continue
+		}
+		code := i % 9
+		if highDigits {
+			code = (i / 9) % 9
+		}
+		leftBlank := antiScrollBlanks[code/3]
+		rightBlank := antiScrollBlanks[code%3]
+
+		if idx := strings.Index(line, "│"); idx >= 0 {
+			pos := idx + len("│")
+			for pos < len(line) && line[pos] == '\x1b' {
+				end := strings.IndexByte(line[pos:], 'm')
+				if end < 0 {
+					break
+				}
+				pos += end + 1
+			}
+			if pos < len(line) && line[pos] == ' ' {
+				line = line[:pos] + leftBlank + line[pos+1:]
+			}
+		}
+
+		if idx := strings.LastIndex(line, "│"); idx > 0 {
+			pos := idx
+			for pos > 0 && line[pos-1] == 'm' {
+				esc := strings.LastIndexByte(line[:pos], '\x1b')
+				if esc < 0 {
+					break
+				}
+				pos = esc
+			}
+			if pos > 0 && line[pos-1] == ' ' {
+				line = line[:pos-1] + rightBlank + line[pos:]
+			}
+		}
+		lines[i] = line
+	}
+	return strings.Join(lines, "\n")
+}
+
+func clampLines(s string, maxLines int) string {
+	if maxLines <= 0 {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) <= maxLines {
+		return s
+	}
+	return strings.Join(lines[:maxLines], "\n")
 }
