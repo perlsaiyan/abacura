@@ -155,16 +155,146 @@ func (sv *ScrollView) ensureWrapped(e *wrappedEntry) {
 		e.visualRows = []string{e.raw}
 		return
 	}
+	display := fixDarkBlackANSI(e.raw)
 	// Fast path: if visible width already fits (no wrap needed), skip ansi.Wrap!
-	if ansi.StringWidth(e.raw) <= sv.width {
-		e.visualRows = []string{e.raw}
+	if ansi.StringWidth(display) <= sv.width {
+		e.visualRows = []string{display}
 		return
 	}
-	wrapped := ansi.Wrap(e.raw, sv.width, "")
+	wrapped := ansi.Wrap(display, sv.width, "")
 	e.visualRows = strings.Split(wrapped, "\n")
 	if len(e.visualRows) == 0 {
 		e.visualRows = []string{""}
 	}
+}
+
+// fixDarkBlackANSI remaps classic MUD ANSI black / bold-black foregrounds (\x1b[1;30m, \x1b[30m)
+// to readable cool-gray TrueColor shades when no bright background color is active.
+// Many modern terminal themes map ANSI color 0 to the dark background and disable bold-is-bright,
+// making classic MUD dark-gray headers and brackets completely invisible.
+func fixDarkBlackANSI(raw string) string {
+	if !strings.Contains(raw, "\x1b[") || !strings.Contains(raw, "30") {
+		return raw
+	}
+
+	var b strings.Builder
+	b.Grow(len(raw) + 32)
+	hasBrightBG := false
+	isBold := false
+
+	i := 0
+	for i < len(raw) {
+		esc := strings.Index(raw[i:], "\x1b[")
+		if esc < 0 {
+			b.WriteString(raw[i:])
+			break
+		}
+		b.WriteString(raw[i : i+esc])
+		i += esc
+
+		// Scan CSI sequence terminator (0x40..0x7E).
+		j := i + 2
+		for j < len(raw) && (raw[j] < 0x40 || raw[j] > 0x7e) {
+			j++
+		}
+		if j >= len(raw) {
+			b.WriteString(raw[i:])
+			break
+		}
+		if raw[j] != 'm' {
+			b.WriteString(raw[i : j+1])
+			i = j + 1
+			continue
+		}
+
+		paramsStr := raw[i+2 : j]
+		if paramsStr == "" {
+			hasBrightBG = false
+			isBold = false
+			b.WriteString(raw[i : j+1])
+			i = j + 1
+			continue
+		}
+
+		parts := strings.Split(paramsStr, ";")
+		// Pass 1: inspect bold & background state within this SGR sequence.
+		seqBrightBG := hasBrightBG
+		seqBold := isBold
+		hasFGBlack := false
+		for k := 0; k < len(parts); k++ {
+			p := parts[k]
+			switch p {
+			case "", "0":
+				seqBrightBG = false
+				seqBold = false
+			case "1":
+				seqBold = true
+			case "22":
+				seqBold = false
+			case "30":
+				hasFGBlack = true
+			case "40", "49":
+				seqBrightBG = false
+			case "41", "42", "43", "44", "45", "46", "47",
+				"100", "101", "102", "103", "104", "105", "106", "107":
+				seqBrightBG = true
+			case "38", "48":
+				isBG := p == "48"
+				if k+1 < len(parts) && parts[k+1] == "5" && k+2 < len(parts) {
+					if isBG {
+						seqBrightBG = parts[k+2] != "0" && parts[k+2] != "16"
+					}
+					k += 2
+				} else if k+1 < len(parts) && parts[k+1] == "2" && k+4 < len(parts) {
+					if isBG {
+						seqBrightBG = true
+					}
+					k += 4
+				}
+			}
+		}
+
+		hasBrightBG = seqBrightBG
+		isBold = seqBold
+
+		if !hasFGBlack || seqBrightBG {
+			b.WriteString(raw[i : j+1])
+			i = j + 1
+			continue
+		}
+
+		// Pass 2: rewrite foreground `30` (skipping extended 38/48 sub-arguments).
+		replacement := "38;2;112;124;158" // readable dim gray on dark backgrounds
+		if seqBold {
+			replacement = "38;2;138;152;188" // crisp bright-black / steel gray for classic 1;30m
+		}
+		outParts := make([]string, 0, len(parts)+4)
+		for k := 0; k < len(parts); k++ {
+			p := parts[k]
+			if p == "38" || p == "48" {
+				if k+1 < len(parts) && parts[k+1] == "5" && k+2 < len(parts) {
+					outParts = append(outParts, parts[k], parts[k+1], parts[k+2])
+					k += 2
+					continue
+				}
+				if k+1 < len(parts) && parts[k+1] == "2" && k+4 < len(parts) {
+					outParts = append(outParts, parts[k], parts[k+1], parts[k+2], parts[k+3], parts[k+4])
+					k += 4
+					continue
+				}
+			}
+			if p == "30" {
+				outParts = append(outParts, replacement)
+			} else {
+				outParts = append(outParts, p)
+			}
+		}
+		b.WriteString("\x1b[")
+		b.WriteString(strings.Join(outParts, ";"))
+		b.WriteByte('m')
+		i = j + 1
+	}
+	return b.String()
 }
 
 // View renders exactly sv.height rows in O(sv.height + sv.offsetFromEnd) time.

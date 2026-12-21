@@ -1331,8 +1331,12 @@ func (m *AppModel) renderCommsBar(height int) string {
 	sv := m.ensureView(m.activeSession)
 	innerH := max(1, height-2)
 	start := max(0, len(sv.comms)-innerH)
-	lines := sv.comms[start:]
-	body := strings.Join(lines, "\n")
+	rawLines := sv.comms[start:]
+	fixed := make([]string, len(rawLines))
+	for i, l := range rawLines {
+		fixed[i] = fixDarkBlackANSI(l)
+	}
+	body := strings.Join(fixed, "\n")
 	if body == "" {
 		body = m.styles.Muted.Render("(No channel messages yet)")
 	}
