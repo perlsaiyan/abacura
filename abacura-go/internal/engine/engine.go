@@ -308,6 +308,14 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 			n, _ := strconv.Atoi(fmt.Sprint(v))
 			return n
 		}
+		if st, ok := s.GMCP.Value("Char.Status"); ok {
+			if m, ok := st.(map[string]any); ok {
+				if qv, exists := m["queue"]; exists {
+					n, _ := strconv.Atoi(fmt.Sprint(qv))
+					return n
+				}
+			}
+		}
 		return 0
 	})
 
@@ -348,6 +356,9 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 			})
 		},
 		func(location string, items []map[string]any) {
+			if obs, ok := s.Adapter.(mud.GMCPItemsObserver); ok {
+				obs.OnGMCPItems(location, items)
+			}
 			s.dispatchEvent("gmcp.items", map[string]any{"location": location, "items": items})
 			s.dispatchEvent("gmcp.items."+location, items)
 		},

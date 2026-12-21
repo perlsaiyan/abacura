@@ -253,3 +253,33 @@ func TestAutoLoginSendsSecretSilently(t *testing.T) {
 		t.Fatalf("expected password sent silently via SendSecret, got %v", api.secrets)
 	}
 }
+
+func TestGMCPCombatClearAndWornWeaponSync(t *testing.T) {
+	a := New()
+	a.OnGMCP("Char.Combat", nil, map[string]any{
+		"fighting": true,
+		"opponent": "a battering ram",
+		"number":   2,
+		"health":   75,
+	})
+	if st := a.Snapshot(); st.Opponent != "a battering ram" || st.OpponentNum != 2 {
+		t.Fatalf("expected active combat state, got %+v", st)
+	}
+
+	// End of combat sends {"fighting":false} with no opponent/number keys.
+	a.OnGMCP("Char.Combat", nil, map[string]any{"fighting": false})
+	if st := a.Snapshot(); st.Opponent != "" || st.OpponentNum != 0 || st.OpponentHP != 0 {
+		t.Fatalf("expected combat state cleared on fighting=false, got %+v", st)
+	}
+
+	// Merged GMCP worn items should keep wield/hold/quickdraw live even without MSDP.
+	a.OnGMCPItems("worn", []map[string]any{
+		{"slot": "wield", "name": "a heavy flaming broadsword"},
+		{"slot": "hold", "name": "the spine of a stingray"},
+		{"slot": "quickdraw", "name": "the Fulgent Harvest"},
+	})
+	st := a.Snapshot()
+	if st.Wield != "a heavy flaming broadsword" || st.Hold != "the spine of a stingray" || st.Quick != "the Fulgent Harvest" {
+		t.Fatalf("expected worn slots synced from GMCP items, got wield=%q hold=%q quick=%q", st.Wield, st.Hold, st.Quick)
+	}
+}

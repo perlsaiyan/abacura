@@ -842,6 +842,9 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			if s, ok := strField(m, "stance"); ok {
 				a.state.Stance = s
 			}
+			if n, ok := intField(m, "queue"); ok {
+				a.state.MudQueue = n
+			}
 			if n, ok := intField(m, "alignment"); ok {
 				a.state.Alignment = n
 			}
@@ -895,19 +898,28 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 		}
 	case "Char.Combat":
 		if isMap {
-			if s, ok := strField(m, "opponent"); ok {
-				a.state.Opponent = s
-			}
-			if n, ok := intField(m, "number"); ok {
-				a.state.OpponentNum = n
-			}
-			if n, ok := intField(m, "health"); ok {
-				a.state.OpponentHP = n
-				a.state.OpponentHPMax = 100
-			}
-			if n, ok := intField(m, "stamina"); ok {
-				a.state.OpponentSP = n
-				a.state.OpponentSPMax = 100
+			if fighting, ok := m["fighting"].(bool); ok && !fighting {
+				a.state.Opponent = ""
+				a.state.OpponentNum = 0
+				a.state.OpponentHP = 0
+				a.state.OpponentHPMax = 0
+				a.state.OpponentSP = 0
+				a.state.OpponentSPMax = 0
+			} else {
+				if s, ok := strField(m, "opponent"); ok {
+					a.state.Opponent = s
+				}
+				if n, ok := intField(m, "number"); ok {
+					a.state.OpponentNum = n
+				}
+				if n, ok := intField(m, "health"); ok {
+					a.state.OpponentHP = n
+					a.state.OpponentHPMax = 100
+				}
+				if n, ok := intField(m, "stamina"); ok {
+					a.state.OpponentSP = n
+					a.state.OpponentSPMax = 100
+				}
 			}
 		}
 	case "Char.Affects":
@@ -1004,6 +1016,34 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			a.upsertRoomFromStateLocked()
 		}
 	}
+}
+
+func (a *Adapter) OnGMCPItems(location string, items []map[string]any) {
+	if !strings.EqualFold(location, "worn") {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.state.WornItems = items
+	var wield, hold, shield, quick string
+	for _, it := range items {
+		slot, _ := strField(it, "slot")
+		name, _ := strField(it, "name")
+		switch strings.ToLower(strings.TrimSpace(slot)) {
+		case "wield":
+			wield = name
+		case "hold", "held":
+			hold = name
+		case "shield":
+			shield = name
+		case "quickdraw":
+			quick = name
+		}
+	}
+	a.state.Wield = wield
+	a.state.Hold = hold
+	a.state.Shield = shield
+	a.state.Quick = quick
 }
 
 func (a *Adapter) OnMSDP(variable string, value any) {

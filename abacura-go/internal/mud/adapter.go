@@ -90,6 +90,12 @@ type LuaExtender interface {
 	RegisterLua(L *glua.LState)
 }
 
+// GMCPItemsObserver is an optional interface implemented by MUD adapters that want
+// notifications whenever GMCP Char.Items deltas are merged for a location (e.g. "worn").
+type GMCPItemsObserver interface {
+	OnGMCPItems(location string, items []map[string]any)
+}
+
 // Factory constructs a fresh Adapter instance for a session.
 type Factory func() Adapter
 
