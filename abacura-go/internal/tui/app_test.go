@@ -1,0 +1,200 @@
+package tui
+
+import (
+	"strings"
+	"testing"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+
+	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/engine"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/storage"
+)
+
+func TestAppModelTypingAndLayoutFit(t *testing.T) {
+	sizes := []struct{ w, h int }{
+		{60, 18},
+		{80, 24},
+		{100, 30},
+		{140, 45},
+	}
+
+	for _, sz := range sizes {
+		cfg := config.DefaultConfig()
+		cfg.Global.LogDir = ""
+		cfg.Global.ScriptDirs = nil
+
+		mgr := engine.NewManager(cfg, nil, nil)
+		mgr.CreateSession("alt", config.SessionConfig{MUD: "generic"})
+		m := NewAppModel(mgr)
+		m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+
+		// Toggle comms, AI drawer, and split mode to verify every panel combination fits.
+		for _, toggle := range []tea.KeyPressMsg{
+			{Code: tea.KeyF4},
+			{Code: tea.KeyF5},
+			{Code: tea.KeyF6},
+		} {
+			m.Update(toggle)
+		}
+
+		for _, r := range "#connect" {
+			m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		if got := m.input.Value(); got != "#connect" {
+			t.Fatalf("[%dx%d] expected input '#connect', got %q", sz.w, sz.h, got)
+		}
+
+		v := m.View()
+		if h := lipgloss.Height(v.Content); h > sz.h {
+			t.Errorf("[%dx%d] View overflowed height: got %d lines (want <= %d)", sz.w, sz.h, h, sz.h)
+		}
+		if !strings.Contains(v.Content, "#connect") {
+			t.Errorf("[%dx%d] typed text '#connect' not visible in rendered View()", sz.w, sz.h)
+		}
+
+		// Verify pressing Enter returns an async Cmd (never runs synchronously in Update)
+		// and executes cleanly.
+		_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if cmd == nil {
+			t.Fatalf("[%dx%d] expected Enter to return async tea.Cmd", sz.w, sz.h)
+		}
+		if m.input.Value() != "" {
+			t.Fatalf("[%dx%d] expected input to reset after Enter", sz.w, sz.h)
+		}
+		_ = cmd()
+
+		// Ctrl+C clears non-empty input, then quits on empty input.
+		m.input.SetValue("oops")
+		_, cmd = m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+		if m.input.Value() != "" || cmd != nil {
+			t.Fatalf("[%dx%d] expected first Ctrl+C to clear input without quitting", sz.w, sz.h)
+		}
+		_, cmd = m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+		if cmd == nil {
+			t.Fatalf("[%dx%d] expected Ctrl+C on empty input to quit", sz.w, sz.h)
+		}
+		mgr.Shutdown()
+	}
+}
+
+func TestNewSessionRendersImmediatelyWithoutResize(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	m := NewAppModel(mgr)
+	// Initial terminal size arrives at startup on "null".
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+
+	// Later, user runs #connect lok ... which creates & switches to "lok" with NO resize event.
+	mgr.CreateSession("lok", config.SessionConfig{MUD: "generic"})
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventSessionCreated, Session: "lok"}})
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventSessionSwitch, Session: "lok"}})
+	m.Update(EngineMsg{Event: engine.UIEvent{
+		Kind:     engine.UIEventLine,
+		Session:  "lok",
+		Raw:      "Welcome to Legends of Kallisti!",
+		Stripped: "Welcome to Legends of Kallisti!",
+	}})
+
+	v := m.View()
+	if !strings.Contains(v.Content, "Welcome to Legends of Kallisti!") {
+		t.Fatalf("new session text did not render before a window resize!\nView:\n%s", v.Content)
+	}
+}
+
+func TestDraggableSidebarsResize(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	m := NewAppModel(mgr)
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	origLeft := m.leftWidth
+	// Click on left sidebar's right border (origLeft-1) and drag right to column 39.
+	m.Update(tea.MouseClickMsg(tea.Mouse{X: origLeft - 1, Y: 10, Button: tea.MouseLeft}))
+	if m.dragTarget != "left" {
+		t.Fatalf("expected dragTarget='left', got %q", m.dragTarget)
+	}
+	m.Update(tea.MouseMotionMsg(tea.Mouse{X: 39, Y: 10, Button: tea.MouseLeft}))
+	if m.leftWidth != 40 {
+		t.Fatalf("expected leftWidth resized to 40, got %d", m.leftWidth)
+	}
+	m.Update(tea.MouseReleaseMsg(tea.Mouse{X: 39, Y: 10, Button: tea.MouseLeft}))
+	if m.dragTarget != "" {
+		t.Fatalf("expected dragTarget cleared on release")
+	}
+
+	// Test vertically dragging the minimap divider inside the right sidebar.
+	leftW, rightW, aiW := m.sidebarWidths()
+	centerW := m.width - leftW - rightW - aiW
+	rightCenterX := leftW + centerW + rightW/2
+	dividerY := 1 + 2 + m.mapHeight // tabBar(1) + border+title(2) + mapHeight(12) = 15
+	m.Update(tea.MouseClickMsg(tea.Mouse{X: rightCenterX, Y: dividerY, Button: tea.MouseLeft}))
+	if m.dragTarget != "map" {
+		t.Fatalf("expected dragTarget='map', got %q", m.dragTarget)
+	}
+	m.Update(tea.MouseMotionMsg(tea.Mouse{X: rightCenterX, Y: dividerY + 6, Button: tea.MouseLeft}))
+	if m.mapHeight != 18 {
+		t.Fatalf("expected mapHeight resized to 18, got %d", m.mapHeight)
+	}
+	m.Update(tea.MouseReleaseMsg(tea.Mouse{X: rightCenterX, Y: dividerY + 6, Button: tea.MouseLeft}))
+	if m.dragTarget != "" {
+		t.Fatalf("expected dragTarget cleared after map resize")
+	}
+}
+
+func TestLayoutPersistenceAndTileMapOverlay(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	store, err := storage.Open(":memory:", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	mgr := engine.NewManager(cfg, store, nil)
+	defer mgr.Shutdown()
+
+	ses := mgr.CreateSession("lok", config.SessionConfig{MUD: "kallisti"})
+	ses.World().UpsertRoom(atlas.Room{MUD: "kallisti", Vnum: "3001", Name: "Market Square", Terrain: "City"})
+
+	m := NewAppModel(mgr)
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventSessionSwitch, Session: "lok"}})
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventStateChange, Session: "lok", Connected: true, Vitals: mud.GenericVitals{RoomVnum: "3001", RoomName: "Market Square"}}})
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventMapStyle, Session: "lok", MapStyle: atlas.MapStyleTiles}})
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventTileZoom, Session: "lok", TileZoom: 32}})
+
+	// Verify native tea.Image attached in sidebar view.
+	v := m.View()
+	if len(v.Images) != 1 || v.Images[0].Image == nil {
+		t.Fatalf("expected 1 native tea.Image in sidebar tile mode, got %d", len(v.Images))
+	}
+
+	// Verify F8 big map modal also renders native tea.Image and toggles zoom with '+'/'-'.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF8})
+	mv := m.View()
+	if len(mv.Images) != 1 {
+		t.Fatalf("expected 1 native tea.Image in F8 big map tile mode, got %d", len(mv.Images))
+	}
+
+	// Create a brand new AppModel against the same SQLite store and verify layout restored!
+	m2 := NewAppModel(mgr)
+	if m2.tileZoom != 32 || m2.defaultMapStyle != atlas.MapStyleTiles {
+		t.Fatalf("expected persisted tileZoom=32 & MapStyleTiles, got zoom=%d style=%q", m2.tileZoom, m2.defaultMapStyle)
+	}
+}

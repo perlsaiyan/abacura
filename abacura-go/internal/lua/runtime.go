@@ -1,0 +1,749 @@
+package lua
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+	glua "github.com/yuin/gopher-lua"
+
+	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
+)
+
+// Host provides the session capabilities exposed to the sandboxed Lua VM.
+type Host interface {
+	SessionName() string
+	IsConnected() bool
+	SendRawCommand(cmd string)
+	HandleInput(line string)
+	OutputClient(text string)
+	AddTrigger(t *automation.Trigger) (string, error)
+	RemoveTriggersBySource(source string) int
+	SetAlias(a *automation.Alias)
+	RemoveAliasesBySource(source string) int
+	RegisterCommand(cmd *automation.Command)
+	RemoveCommandsBySource(source string) int
+	AddTicker(t *automation.Ticker) string
+	RemoveTickersBySource(source string) int
+	SubscribeEvent(eventType, source string, fn func(payload any))
+	UnsubscribeEventsBySource(source string) int
+	EnqueueTask(t automation.Task) uint64
+	FlushQueue(queueName string) int
+	GMCPValue(pkg string) (any, bool)
+	MSDPValue(variable string) (any, bool)
+	GetKV(key string) (string, bool, error)
+	SetKV(key, val string) error
+	ListSessions() []string
+	SendToSession(sessionName, line string) error
+}
+
+// Runtime wraps a sandboxed per-session gopher-lua state with hot-reload and live REPL.
+type Runtime struct {
+	mu            sync.Mutex
+	L             *glua.LState
+	host          Host
+	callTimeout   time.Duration
+	currentSource string
+	loadedFiles   map[string]time.Time
+	watcher       *fsnotify.Watcher
+	watchStop     chan struct{}
+}
+
+// NewRuntime creates a sandboxed Lua runtime (no os/io/package escape) bound to host.
+func NewRuntime(host Host) *Runtime {
+	L := glua.NewState(glua.Options{
+		SkipOpenLibs: true,
+	})
+	// Open only safe standard libraries (omit os, io, package, debug).
+	for _, pair := range []struct {
+		name string
+		fn   glua.LGFunction
+	}{
+		{glua.LoadLibName, openSafeBase},
+		{glua.TabLibName, glua.OpenTable},
+		{glua.StringLibName, glua.OpenString},
+		{glua.MathLibName, glua.OpenMath},
+		{glua.CoroutineLibName, glua.OpenCoroutine},
+	} {
+		L.Push(L.NewFunction(pair.fn))
+		L.Push(glua.LString(pair.name))
+		L.Call(1, 0)
+	}
+
+	rt := &Runtime{
+		L:           L,
+		host:        host,
+		callTimeout: 2 * time.Second,
+		loadedFiles: make(map[string]time.Time),
+	}
+	rt.registerAPI()
+	return rt
+}
+
+// openSafeBase opens Lua base functions while stripping dangerous file/bytecode loaders.
+func openSafeBase(L *glua.LState) int {
+	glua.OpenBase(L)
+	for _, blocked := range []string{"dofile", "loadfile", "load", "loadstring"} {
+		L.SetGlobal(blocked, glua.LNil)
+	}
+	return 0
+}
+
+// Close shuts down the watcher and closes the Lua VM.
+func (rt *Runtime) Close() {
+	rt.mu.Lock()
+	if rt.watchStop != nil {
+		close(rt.watchStop)
+		rt.watchStop = nil
+	}
+	if rt.watcher != nil {
+		_ = rt.watcher.Close()
+		rt.watcher = nil
+	}
+	if rt.L != nil {
+		rt.L.Close()
+		rt.L = nil
+	}
+	rt.mu.Unlock()
+}
+
+// LoadFile loads (or hot-reloads) a Lua script file, unregistering any previous
+// triggers/aliases/commands/tickers/events owned by that file first.
+func (rt *Runtime) LoadFile(path string) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	srcBytes, err := os.ReadFile(absPath)
+	if err != nil {
+		return fmt.Errorf("read lua script %s: %w", absPath, err)
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return err
+	}
+
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.L == nil {
+		return fmt.Errorf("lua runtime closed")
+	}
+
+	// Clean up prior registrations from this file before re-executing.
+	rt.cleanupSource(absPath)
+	rt.currentSource = absPath
+	defer func() { rt.currentSource = "" }()
+
+	if err := rt.runWithTimeout(func() error {
+		fn, err := rt.L.LoadString(string(srcBytes))
+		if err != nil {
+			return err
+		}
+		rt.L.Push(fn)
+		return rt.L.PCall(0, 0, nil)
+	}); err != nil {
+		return fmt.Errorf("lua %s: %w", filepath.Base(absPath), err)
+	}
+
+	rt.loadedFiles[absPath] = info.ModTime()
+	return nil
+}
+
+// LoadString executes Lua source associated with a logical source name (great for AI-authored scripts).
+func (rt *Runtime) LoadString(sourceName, code string) error {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.L == nil {
+		return fmt.Errorf("lua runtime closed")
+	}
+
+	rt.cleanupSource(sourceName)
+	rt.currentSource = sourceName
+	defer func() { rt.currentSource = "" }()
+
+	return rt.runWithTimeout(func() error {
+		fn, err := rt.L.LoadString(code)
+		if err != nil {
+			return err
+		}
+		rt.L.Push(fn)
+		return rt.L.PCall(0, 0, nil)
+	})
+}
+
+// LoadDir loads all *.lua files in dir (non-recursive, sorted).
+func (rt *Runtime) LoadDir(dir string) []error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return []error{err}
+	}
+	var errs []error
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".lua") || strings.HasPrefix(e.Name(), "_") {
+			continue
+		}
+		if err := rt.LoadFile(filepath.Join(dir, e.Name())); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+// ReloadAll reloads all previously loaded Lua files that changed on disk (or all if force=true).
+func (rt *Runtime) ReloadAll(force bool) (reloaded []string, errs []error) {
+	rt.mu.Lock()
+	files := make(map[string]time.Time, len(rt.loadedFiles))
+	for k, v := range rt.loadedFiles {
+		files[k] = v
+	}
+	rt.mu.Unlock()
+
+	for path, prevMod := range files {
+		info, err := os.Stat(path)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !force && !info.ModTime().After(prevMod) {
+			continue
+		}
+		if err := rt.LoadFile(path); err != nil {
+			errs = append(errs, err)
+		} else {
+			reloaded = append(reloaded, path)
+		}
+	}
+	sort.Strings(reloaded)
+	return reloaded, errs
+}
+
+// WatchDirs watches directories with fsnotify and automatically hot-reloads modified .lua files.
+func (rt *Runtime) WatchDirs(dirs []string, onReload func(path string, err error)) error {
+	w, err := fsnotify.NewWatcher()
+	if err != nil {
+		return err
+	}
+	added := 0
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		if info, err := os.Stat(d); err == nil && info.IsDir() {
+			if err := w.Add(d); err == nil {
+				added++
+			}
+		}
+	}
+	if added == 0 {
+		_ = w.Close()
+		return nil
+	}
+
+	stop := make(chan struct{})
+	rt.mu.Lock()
+	rt.watcher = w
+	rt.watchStop = stop
+	rt.mu.Unlock()
+
+	go func() {
+		// Debounce rapid editor write/rename bursts.
+		lastEvent := make(map[string]time.Time)
+		for {
+			select {
+			case <-stop:
+				return
+			case ev, ok := <-w.Events:
+				if !ok {
+					return
+				}
+				if !strings.HasSuffix(ev.Name, ".lua") {
+					continue
+				}
+				if ev.Op&(fsnotify.Write|fsnotify.Create) == 0 {
+					continue
+				}
+				now := time.Now()
+				if prev, ok := lastEvent[ev.Name]; ok && now.Sub(prev) < 150*time.Millisecond {
+					continue
+				}
+				lastEvent[ev.Name] = now
+				err := rt.LoadFile(ev.Name)
+				if onReload != nil {
+					onReload(ev.Name, err)
+				}
+			case _, ok := <-w.Errors:
+				if !ok {
+					return
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+// Eval evaluates a live REPL expression or statement (backing `## <code>`).
+func (rt *Runtime) Eval(code string) (string, error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return "", nil
+	}
+
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.L == nil {
+		return "", fmt.Errorf("lua runtime closed")
+	}
+
+	rt.currentSource = "repl"
+	defer func() { rt.currentSource = "" }()
+
+	var result string
+	err := rt.runWithTimeout(func() error {
+		top := rt.L.GetTop()
+		defer rt.L.SetTop(top)
+
+		// First try as an expression (`return <code>`) so `## 2 + 2` returns "4".
+		fn, err := rt.L.LoadString("return " + code)
+		if err != nil {
+			// Fall back to executing as a statement block.
+			fn, err = rt.L.LoadString(code)
+			if err != nil {
+				return err
+			}
+		}
+		rt.L.Push(fn)
+		if err := rt.L.PCall(0, glua.MultRet, nil); err != nil {
+			return err
+		}
+		nret := rt.L.GetTop() - top
+		if nret <= 0 {
+			return nil
+		}
+		parts := make([]string, 0, nret)
+		for i := 1; i <= nret; i++ {
+			v := rt.L.Get(top + i)
+			if v != glua.LNil || nret > 1 {
+				parts = append(parts, FormatLValue(v))
+			}
+		}
+		result = strings.Join(parts, "\t")
+		return nil
+	})
+	return result, err
+}
+
+// CallFunc invokes a Lua function safely under the VM lock and timeout.
+func (rt *Runtime) CallFunc(fn *glua.LFunction, args ...glua.LValue) error {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.L == nil {
+		return nil
+	}
+	return rt.runWithTimeout(func() error {
+		return rt.L.CallByParam(glua.P{
+			Fn:      fn,
+			NRet:    0,
+			Protect: true,
+		}, args...)
+	})
+}
+
+// ValidateSyntax checks whether Lua source compiles cleanly without executing it (used by AI authoring).
+func ValidateSyntax(code string) error {
+	L := glua.NewState(glua.Options{SkipOpenLibs: true})
+	defer L.Close()
+	_, err := L.LoadString(code)
+	return err
+}
+
+func (rt *Runtime) runWithTimeout(fn func() error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), rt.callTimeout)
+	defer cancel()
+	rt.L.SetContext(ctx)
+	defer rt.L.RemoveContext()
+	return fn()
+}
+
+func (rt *Runtime) cleanupSource(source string) {
+	if source == "" || rt.host == nil {
+		return
+	}
+	rt.host.RemoveTriggersBySource(source)
+	rt.host.RemoveAliasesBySource(source)
+	rt.host.RemoveCommandsBySource(source)
+	rt.host.RemoveTickersBySource(source)
+	rt.host.UnsubscribeEventsBySource(source)
+}
+
+func (rt *Runtime) registerAPI() {
+	L := rt.L
+
+	L.SetGlobal("send", L.NewFunction(func(L *glua.LState) int {
+		cmd := L.CheckString(1)
+		rt.host.SendRawCommand(cmd)
+		return 0
+	}))
+
+	L.SetGlobal("input", L.NewFunction(func(L *glua.LState) int {
+		line := L.CheckString(1)
+		rt.host.HandleInput(line)
+		return 0
+	}))
+
+	L.SetGlobal("output", L.NewFunction(func(L *glua.LState) int {
+		msg := L.CheckString(1)
+		rt.host.OutputClient(msg)
+		return 0
+	}))
+
+	L.SetGlobal("print", L.NewFunction(func(L *glua.LState) int {
+		top := L.GetTop()
+		parts := make([]string, 0, top)
+		for i := 1; i <= top; i++ {
+			parts = append(parts, FormatLValue(L.Get(i)))
+		}
+		rt.host.OutputClient(strings.Join(parts, "\t"))
+		return 0
+	}))
+
+	// on_action(pattern, fn, [opts]) -> trigger_id
+	L.SetGlobal("on_action", L.NewFunction(func(L *glua.LState) int {
+		pattern := L.CheckString(1)
+		fn := L.CheckFunction(2)
+		var name string
+		var priority int
+		var color bool
+		if tbl := L.OptTable(3, nil); tbl != nil {
+			if v := tbl.RawGetString("name"); v != glua.LNil {
+				name = v.String()
+			}
+			if v, ok := tbl.RawGetString("priority").(glua.LNumber); ok {
+				priority = int(v)
+			}
+			if v, ok := tbl.RawGetString("color").(glua.LBool); ok {
+				color = bool(v)
+			}
+		}
+
+		src := rt.currentSource
+		id, err := rt.host.AddTrigger(&automation.Trigger{
+			Name:     name,
+			Source:   src,
+			Pattern:  pattern,
+			Priority: priority,
+			Color:    color,
+			Callback: func(ctx *automation.LineContext, matches []string) {
+				// Build Lua match table (1-indexed capture groups, plus [0] = full match).
+				mtbl := rt.L.NewTable()
+				for i, m := range matches {
+					mtbl.RawSetInt(i, glua.LString(m))
+				}
+				ctbl := rt.L.NewTable()
+				ctbl.RawSetString("raw", glua.LString(ctx.Raw))
+				ctbl.RawSetString("stripped", glua.LString(ctx.Stripped))
+				ctbl.RawSetString("gag", rt.L.NewFunction(func(L *glua.LState) int {
+					ctx.Gag = true
+					return 0
+				}))
+				if err := rt.CallFunc(fn, mtbl, ctbl); err != nil {
+					rt.host.OutputClient(fmt.Sprintf("[lua trigger error] %v", err))
+				}
+			},
+		})
+		if err != nil {
+			L.RaiseError("on_action: %v", err)
+			return 0
+		}
+		L.Push(glua.LString(id))
+		return 1
+	}))
+
+	// on_event(eventType, fn)
+	L.SetGlobal("on_event", L.NewFunction(func(L *glua.LState) int {
+		eventType := L.CheckString(1)
+		fn := L.CheckFunction(2)
+		src := rt.currentSource
+		rt.host.SubscribeEvent(eventType, src, func(payload any) {
+			rt.mu.Lock()
+			if rt.L == nil {
+				rt.mu.Unlock()
+				return
+			}
+			lval := GoToLua(rt.L, payload)
+			err := rt.runWithTimeout(func() error {
+				return rt.L.CallByParam(glua.P{
+					Fn:      fn,
+					NRet:    0,
+					Protect: true,
+				}, lval)
+			})
+			rt.mu.Unlock()
+			if err != nil {
+				rt.host.OutputClient(fmt.Sprintf("[lua event %s error] %v", eventType, err))
+			}
+		})
+		return 0
+	}))
+
+	// on_alias(name, expansion_or_fn)
+	L.SetGlobal("on_alias", L.NewFunction(func(L *glua.LState) int {
+		name := L.CheckString(1)
+		v := L.CheckAny(2)
+		a := &automation.Alias{
+			Name:   name,
+			Source: rt.currentSource,
+		}
+		switch tv := v.(type) {
+		case glua.LString:
+			a.Expansion = string(tv)
+		case *glua.LFunction:
+			a.Callback = func(args string) error {
+				return rt.CallFunc(tv, glua.LString(args))
+			}
+		default:
+			L.ArgError(2, "expected string or function")
+			return 0
+		}
+		rt.host.SetAlias(a)
+		return 0
+	}))
+
+	// on_command(name, fn, [description])
+	L.SetGlobal("on_command", L.NewFunction(func(L *glua.LState) int {
+		name := L.CheckString(1)
+		fn := L.CheckFunction(2)
+		desc := L.OptString(3, "Lua command")
+		rt.host.RegisterCommand(&automation.Command{
+			Name:        name,
+			Description: desc,
+			Source:      rt.currentSource,
+			Handler: func(args string) error {
+				return rt.CallFunc(fn, glua.LString(args))
+			},
+		})
+		return 0
+	}))
+
+	// every(seconds, fn, [name]) -> ticker_id
+	L.SetGlobal("every", L.NewFunction(func(L *glua.LState) int {
+		secs := float64(L.CheckNumber(1))
+		fn := L.CheckFunction(2)
+		name := L.OptString(3, "")
+		id := rt.host.AddTicker(&automation.Ticker{
+			Name:     name,
+			Source:   rt.currentSource,
+			Interval: time.Duration(secs * float64(time.Second)),
+			Repeats:  -1,
+			Callback: func() {
+				if err := rt.CallFunc(fn); err != nil {
+					rt.host.OutputClient(fmt.Sprintf("[lua ticker error] %v", err))
+				}
+			},
+		})
+		L.Push(glua.LString(id))
+		return 1
+	}))
+
+	// after(seconds, fn, [name]) -> ticker_id (one-shot)
+	L.SetGlobal("after", L.NewFunction(func(L *glua.LState) int {
+		secs := float64(L.CheckNumber(1))
+		fn := L.CheckFunction(2)
+		name := L.OptString(3, "")
+		id := rt.host.AddTicker(&automation.Ticker{
+			Name:     name,
+			Source:   rt.currentSource,
+			Interval: time.Duration(secs * float64(time.Second)),
+			Repeats:  1,
+			Callback: func() {
+				if err := rt.CallFunc(fn); err != nil {
+					rt.host.OutputClient(fmt.Sprintf("[lua timer error] %v", err))
+				}
+			},
+		})
+		L.Push(glua.LString(id))
+		return 1
+	}))
+
+	// queue module
+	qTbl := L.NewTable()
+	qTbl.RawSetString("add", L.NewFunction(func(L *glua.LState) int {
+		cmd := L.CheckString(1)
+		task := automation.Task{
+			Cmd:      cmd,
+			Queue:    "any",
+			Priority: automation.DefaultQueuePriority,
+			Duration: automation.DefaultTaskDuration,
+			Tag:      "lua",
+		}
+		if opts := L.OptTable(2, nil); opts != nil {
+			if v := opts.RawGetString("q"); v != glua.LNil {
+				task.Queue = v.String()
+			}
+			if v, ok := opts.RawGetString("priority").(glua.LNumber); ok {
+				task.Priority = int(v)
+			}
+			if v, ok := opts.RawGetString("dur").(glua.LNumber); ok {
+				task.Duration = time.Duration(float64(v) * float64(time.Second))
+			}
+			if v, ok := opts.RawGetString("delay").(glua.LNumber); ok {
+				task.Delay = time.Duration(float64(v) * float64(time.Second))
+			}
+			if v, ok := opts.RawGetString("exclusive").(glua.LBool); ok {
+				task.Exclusive = bool(v)
+			}
+		}
+		id := rt.host.EnqueueTask(task)
+		L.Push(glua.LNumber(id))
+		return 1
+	}))
+	qTbl.RawSetString("flush", L.NewFunction(func(L *glua.LState) int {
+		q := L.OptString(1, "")
+		n := rt.host.FlushQueue(q)
+		L.Push(glua.LNumber(n))
+		return 1
+	}))
+	L.SetGlobal("queue", qTbl)
+
+	// state module (persistent KV backed by SQLite)
+	sTbl := L.NewTable()
+	sTbl.RawSetString("get", L.NewFunction(func(L *glua.LState) int {
+		key := L.CheckString(1)
+		val, ok, err := rt.host.GetKV(key)
+		if err != nil || !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		L.Push(glua.LString(val))
+		return 1
+	}))
+	sTbl.RawSetString("set", L.NewFunction(func(L *glua.LState) int {
+		key := L.CheckString(1)
+		val := L.CheckString(2)
+		if err := rt.host.SetKV(key, val); err != nil {
+			L.RaiseError("state.set: %v", err)
+			return 0
+		}
+		return 0
+	}))
+	L.SetGlobal("state", sTbl)
+
+	// session table
+	sesTbl := L.NewTable()
+	sesTbl.RawSetString("name", glua.LString(rt.host.SessionName()))
+	sesTbl.RawSetString("connected", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LBool(rt.host.IsConnected()))
+		return 1
+	}))
+	sesTbl.RawSetString("gmcp", L.NewFunction(func(L *glua.LState) int {
+		pkg := L.CheckString(1)
+		v, ok := rt.host.GMCPValue(pkg)
+		if !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		L.Push(GoToLua(L, v))
+		return 1
+	}))
+	sesTbl.RawSetString("msdp", L.NewFunction(func(L *glua.LState) int {
+		key := L.CheckString(1)
+		v, ok := rt.host.MSDPValue(key)
+		if !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		L.Push(GoToLua(L, v))
+		return 1
+	}))
+	L.SetGlobal("session", sesTbl)
+
+	// sessions table (cross-session coordination)
+	allTbl := L.NewTable()
+	allTbl.RawSetString("list", L.NewFunction(func(L *glua.LState) int {
+		names := rt.host.ListSessions()
+		t := L.NewTable()
+		for i, n := range names {
+			t.RawSetInt(i+1, glua.LString(n))
+		}
+		L.Push(t)
+		return 1
+	}))
+	allTbl.RawSetString("send", L.NewFunction(func(L *glua.LState) int {
+		target := L.CheckString(1)
+		cmd := L.CheckString(2)
+		if err := rt.host.SendToSession(target, cmd); err != nil {
+			L.RaiseError("sessions.send: %v", err)
+			return 0
+		}
+		return 0
+	}))
+	L.SetGlobal("sessions", allTbl)
+}
+
+// GoToLua recursively converts Go JSON/MSDP values into Lua values.
+func GoToLua(L *glua.LState, v any) glua.LValue {
+	switch tv := v.(type) {
+	case nil:
+		return glua.LNil
+	case bool:
+		return glua.LBool(tv)
+	case string:
+		return glua.LString(tv)
+	case int:
+		return glua.LNumber(tv)
+	case int64:
+		return glua.LNumber(tv)
+	case float64:
+		return glua.LNumber(tv)
+	case []any:
+		tbl := L.NewTable()
+		for i, elem := range tv {
+			tbl.RawSetInt(i+1, GoToLua(L, elem))
+		}
+		return tbl
+	case map[string]any:
+		tbl := L.NewTable()
+		for k, val := range tv {
+			tbl.RawSetString(k, GoToLua(L, val))
+		}
+		return tbl
+	case []map[string]any:
+		tbl := L.NewTable()
+		for i, elem := range tv {
+			tbl.RawSetInt(i+1, GoToLua(L, elem))
+		}
+		return tbl
+	default:
+		b, err := json.Marshal(tv)
+		if err == nil {
+			var decoded any
+			if json.Unmarshal(b, &decoded) == nil {
+				return GoToLua(L, decoded)
+			}
+		}
+		return glua.LString(fmt.Sprint(tv))
+	}
+}
+
+// FormatLValue renders a Lua value cleanly for REPL display.
+func FormatLValue(v glua.LValue) string {
+	switch tv := v.(type) {
+	case *glua.LTable:
+		var parts []string
+		tv.ForEach(func(k, val glua.LValue) {
+			parts = append(parts, fmt.Sprintf("%s=%s", k.String(), FormatLValue(val)))
+		})
+		return "{" + strings.Join(parts, ", ") + "}"
+	default:
+		return v.String()
+	}
+}

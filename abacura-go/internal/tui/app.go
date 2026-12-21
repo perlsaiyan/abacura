@@ -1,0 +1,1350 @@
+package tui
+
+import (
+	"encoding/json"
+	"fmt"
+	"image"
+	"strings"
+	"time"
+
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+
+	"github.com/perlsaiyan/abacura/abacura-go/internal/ai"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/engine"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/tui/graphics"
+)
+
+// EngineMsg wraps an engine.UIEvent as a Bubble Tea message.
+type EngineMsg struct {
+	Event engine.UIEvent
+}
+
+type frameFlushMsg struct{}
+
+// Styles defines the TUI theme using Lip Gloss v2.
+type Styles struct {
+	TabBar       lipgloss.Style
+	TabActive    lipgloss.Style
+	TabInactive  lipgloss.Style
+	TabBadge     lipgloss.Style
+	PaneBorder   lipgloss.Style
+	PaneActive   lipgloss.Style
+	Sidebar      lipgloss.Style
+	SidebarDrag  lipgloss.Style
+	SidebarTitle lipgloss.Style
+	CommsBox     lipgloss.Style
+	StatusBar    lipgloss.Style
+	InputBox     lipgloss.Style
+	ModalBox     lipgloss.Style
+	ConfirmBar   lipgloss.Style
+	Muted        lipgloss.Style
+	Connected    lipgloss.Style
+	Disconnected lipgloss.Style
+	CombatBadge  lipgloss.Style
+}
+
+func DefaultStyles() Styles {
+	return Styles{
+		TabBar:       lipgloss.NewStyle().Background(lipgloss.Color("#1a1b26")).Foreground(lipgloss.Color("#c0caf5")),
+		TabActive:    lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("#3b4261")).Foreground(lipgloss.Color("#ffffff")).Padding(0, 1),
+		TabInactive:  lipgloss.NewStyle().Background(lipgloss.Color("#1f2335")).Foreground(lipgloss.Color("#7aa2f7")).Padding(0, 1),
+		TabBadge:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#e0af68")),
+		PaneBorder:   lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#3b4261")),
+		PaneActive:   lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#7aa2f7")),
+		Sidebar:      lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#3b4261")).Padding(0, 1),
+		SidebarDrag:  lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#e0af68")).Padding(0, 1),
+		SidebarTitle: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#7dcfff")),
+		CommsBox:     lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#bb9af7")).Padding(0, 1),
+		StatusBar:    lipgloss.NewStyle().Background(lipgloss.Color("#1a1b26")).Foreground(lipgloss.Color("#a9b1d6")).Padding(0, 1),
+		InputBox:     lipgloss.NewStyle().Border(lipgloss.NormalBorder(), true, false, false, false).BorderForeground(lipgloss.Color("#3b4261")),
+		ModalBox:     lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("#7dcfff")).Padding(0, 1),
+		ConfirmBar:   lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("#e0af68")).Foreground(lipgloss.Color("#1a1b26")).Padding(0, 1),
+		Muted:        lipgloss.NewStyle().Foreground(lipgloss.Color("#565f89")),
+		Connected:    lipgloss.NewStyle().Foreground(lipgloss.Color("#9ece6a")),
+		Disconnected: lipgloss.NewStyle().Foreground(lipgloss.Color("#f7768e")),
+		CombatBadge:  lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#f7768e")),
+	}
+}
+
+type sessionView struct {
+	scroll       *ScrollView
+	comms        []string
+	aiEntries    []ai.CopilotEntry
+	vitals       mud.GenericVitals
+	queue        automation.TaskSnapshot
+	mapStyle     atlas.MapStyle
+	connected    bool
+	passwordMode bool
+	history      []string
+	histIdx      int
+
+	cachedMapVnum    string
+	cachedMapStyle   atlas.MapStyle
+	cachedMapW       int
+	cachedMapH       int
+	cachedMapVersion uint64
+	cachedMapZoom    int
+	cachedMapStr     string
+	cachedMapImg     *image.RGBA
+	cachedMapKey     string
+}
+
+type persistedLayout struct {
+	LeftWidth  int            `json:"left_width"`
+	RightWidth int            `json:"right_width"`
+	AIWidth    int            `json:"ai_width"`
+	MapHeight  int            `json:"map_height"`
+	TileZoom   int            `json:"tile_zoom"`
+	ShowLeft   bool           `json:"show_left"`
+	ShowRight  bool           `json:"show_right"`
+	ShowComms  bool           `json:"show_comms"`
+	ShowAI     bool           `json:"show_ai"`
+	MapStyle   atlas.MapStyle `json:"map_style"`
+}
+
+// AppModel is the root Bubble Tea v2 model for Abacura.
+type AppModel struct {
+	mgr    *engine.Manager
+	styles Styles
+
+	width  int
+	height int
+
+	activeSession    string
+	secondarySession string
+	splitMode        bool
+
+	showLeftSidebar  bool
+	showRightSidebar bool
+	showComms        bool
+	showAIDrawer     bool
+	showBigMap       bool
+
+	// Draggable sidebar widths & map height (persisted to SQLite kv_state).
+	leftWidth       int
+	rightWidth      int
+	aiWidth         int
+	mapHeight       int
+	tileZoom        int
+	defaultMapStyle atlas.MapStyle
+	dragTarget      string // "", "left", "right", "ai", "map"
+
+	pendingAI []ai.PendingAction
+
+	// Optional terminal graphics preview (Kitty/Sixel native tea.Image or TrueColor half-block).
+	gfxProtocol  graphics.Protocol
+	previewImage image.Image
+	previewPath  string
+
+	// Cached F8 big-map pixel image so View() never re-renders on blink ticks.
+	bigMapKey string
+	bigMapImg *image.RGBA
+
+	flushArmed bool
+	views      map[string]*sessionView
+	input      textinput.Model
+}
+
+// NewAppModel constructs the root TUI model bound to the engine Manager.
+func NewAppModel(mgr *engine.Manager) *AppModel {
+	ti := textinput.New()
+	ti.Prompt = "❯ "
+	ti.Placeholder = "Type command or #help (drag sidebar borders | F5 AI | F6 split | F8 map | Ctrl+X AI kill | Ctrl+C quit)"
+	ti.Focus()
+
+	m := &AppModel{
+		mgr:              mgr,
+		styles:           DefaultStyles(),
+		width:            120,
+		height:           40,
+		activeSession:    "null",
+		showLeftSidebar:  true,
+		showRightSidebar: true,
+		leftWidth:        28,
+		rightWidth:       30,
+		aiWidth:          34,
+		mapHeight:        12,
+		tileZoom:         24,
+		defaultMapStyle:  atlas.MapStyleAuto,
+		gfxProtocol:      graphics.DetectProtocol(mgr.Config.Global.GraphicsProtocol),
+		views:            make(map[string]*sessionView),
+		input:            ti,
+	}
+
+	m.loadLayout()
+
+	for _, name := range mgr.SessionNames() {
+		m.ensureView(name)
+	}
+	m.relayout()
+	return m
+}
+
+func (m *AppModel) loadLayout() {
+	raw := m.mgr.LoadLayout()
+	if raw == "" {
+		return
+	}
+	var pl persistedLayout
+	if json.Unmarshal([]byte(raw), &pl) != nil {
+		return
+	}
+	if pl.LeftWidth >= 14 && pl.LeftWidth <= 60 {
+		m.leftWidth = pl.LeftWidth
+	}
+	if pl.RightWidth >= 14 && pl.RightWidth <= 60 {
+		m.rightWidth = pl.RightWidth
+	}
+	if pl.AIWidth >= 16 && pl.AIWidth <= 60 {
+		m.aiWidth = pl.AIWidth
+	}
+	if pl.MapHeight >= 3 && pl.MapHeight <= 60 {
+		m.mapHeight = pl.MapHeight
+	}
+	if pl.TileZoom >= 12 && pl.TileZoom <= 64 {
+		m.tileZoom = pl.TileZoom
+	}
+	m.showLeftSidebar = pl.ShowLeft
+	m.showRightSidebar = pl.ShowRight
+	m.showComms = pl.ShowComms
+	m.showAIDrawer = pl.ShowAI
+	if pl.MapStyle != "" {
+		m.defaultMapStyle = pl.MapStyle
+	}
+}
+
+func (m *AppModel) saveLayout() {
+	b, err := json.Marshal(persistedLayout{
+		LeftWidth:  m.leftWidth,
+		RightWidth: m.rightWidth,
+		AIWidth:    m.aiWidth,
+		MapHeight:  m.mapHeight,
+		TileZoom:   m.tileZoom,
+		ShowLeft:   m.showLeftSidebar,
+		ShowRight:  m.showRightSidebar,
+		ShowComms:  m.showComms,
+		ShowAI:     m.showAIDrawer,
+		MapStyle:   m.defaultMapStyle,
+	})
+	if err == nil {
+		m.mgr.SaveLayout(string(b))
+	}
+}
+
+func (m *AppModel) ensureView(name string) *sessionView {
+	if sv, ok := m.views[name]; ok {
+		return sv
+	}
+	maxLines := m.mgr.Config.Global.ScrollbackLines
+	if maxLines <= 0 {
+		maxLines = 10000
+	}
+	sv := &sessionView{
+		scroll:   NewScrollView(maxLines),
+		mapStyle: m.defaultMapStyle,
+		histIdx:  -1,
+	}
+	if ses, ok := m.mgr.Session(name); ok {
+		sv.connected = ses.IsConnected()
+		sv.vitals = ses.Vitals()
+		sv.queue = ses.Queue.Snapshot()
+		if st := ses.MapStyle(); st != "" && st != atlas.MapStyleAuto {
+			sv.mapStyle = st
+		}
+		for _, l := range ses.ScrollbackSnapshot() {
+			sv.scroll.Append(l.Raw)
+		}
+		for _, c := range ses.CommsSnapshot() {
+			sv.comms = append(sv.comms, c.Raw)
+		}
+	}
+	if m.mgr.AI != nil {
+		sv.aiEntries = m.mgr.AI.DrawerEntries(name)
+	}
+	m.views[name] = sv
+	return sv
+}
+
+func (m *AppModel) Init() tea.Cmd {
+	return textinput.Blink
+}
+
+func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.mgr.Resize(uint16(max(20, msg.Width)), uint16(max(10, msg.Height)))
+		m.relayout()
+		return m, nil
+
+	case frameFlushMsg:
+		m.flushArmed = false
+		return m, nil
+
+	case EngineMsg:
+		return m.handleEngineEvent(msg.Event)
+
+	case tea.KeyPressMsg:
+		return m.handleKey(msg)
+
+	case tea.MouseClickMsg:
+		return m.handleMouseClick(msg)
+
+	case tea.MouseMotionMsg:
+		return m.handleMouseMotion(msg)
+
+	case tea.MouseReleaseMsg:
+		if m.dragTarget != "" {
+			m.dragTarget = ""
+			m.saveLayout()
+		}
+		return m, nil
+
+	case tea.MouseWheelMsg:
+		if sv := m.views[m.activeSession]; sv != nil {
+			mouse := msg.Mouse()
+			if mouse.Button == tea.MouseWheelUp {
+				sv.scroll.ScrollUp(3)
+			} else if mouse.Button == tea.MouseWheelDown {
+				sv.scroll.ScrollDown(3)
+			}
+		}
+		return m, nil
+	}
+
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(msg)
+	return m, cmd
+}
+
+func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
+	mouse := msg.Mouse()
+	if mouse.Button != tea.MouseLeft {
+		return m, nil
+	}
+	leftW, rightW, aiW := m.sidebarWidths()
+	centerW := max(20, m.width-leftW-rightW-aiW)
+
+	// Hit-test vertical borders within +/-1 column for effortless dragging.
+	if leftW > 0 && absInt(mouse.X-(leftW-1)) <= 1 {
+		m.dragTarget = "left"
+		return m, nil
+	}
+	if rightW > 0 {
+		rightEdge := leftW + centerW
+		if absInt(mouse.X-rightEdge) <= 1 {
+			m.dragTarget = "right"
+			return m, nil
+		}
+		// Hit-test the horizontal map resize handle inside the right sidebar.
+		if mouse.X > rightEdge && mouse.X < rightEdge+rightW-1 {
+			commsH := 0
+			if m.showComms {
+				commsH = 6
+			}
+			bodyH := max(5, m.height-1-commsH-m.confirmHeight()-1-2)
+			mapH := m.effectiveMapHeight(bodyH)
+			dividerY := 1 + commsH + 2 + mapH
+			if absInt(mouse.Y-dividerY) <= 1 {
+				m.dragTarget = "map"
+				return m, nil
+			}
+		}
+	}
+	if aiW > 0 {
+		aiEdge := leftW + centerW + rightW
+		if absInt(mouse.X-aiEdge) <= 1 {
+			m.dragTarget = "ai"
+			return m, nil
+		}
+	}
+	return m, nil
+}
+
+func (m *AppModel) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd) {
+	if m.dragTarget == "" {
+		return m, nil
+	}
+	mouse := msg.Mouse()
+	const minSidebar = 14
+	const maxSidebar = 60
+
+	switch m.dragTarget {
+	case "left":
+		m.leftWidth = clampInt(mouse.X+1, minSidebar, min(maxSidebar, m.width-40))
+	case "right":
+		aiW := 0
+		if m.showAIDrawer {
+			aiW = m.aiWidth
+		}
+		newRight := m.width - aiW - mouse.X
+		m.rightWidth = clampInt(newRight, minSidebar, min(maxSidebar, m.width-40))
+	case "ai":
+		newAI := m.width - mouse.X
+		m.aiWidth = clampInt(newAI, minSidebar, min(maxSidebar, m.width-40))
+	case "map":
+		commsH := 0
+		if m.showComms {
+			commsH = 6
+		}
+		bodyH := max(5, m.height-1-commsH-m.confirmHeight()-1-2)
+		sidebarTop := 1 + commsH
+		desired := mouse.Y - (sidebarTop + 2)
+		m.mapHeight = clampInt(desired, 3, max(6, bodyH-8))
+	}
+	m.relayout()
+	return m, nil
+}
+
+func (m *AppModel) armFlush() tea.Cmd {
+	if m.flushArmed {
+		return nil
+	}
+	m.flushArmed = true
+	return tea.Tick(16*time.Millisecond, func(time.Time) tea.Msg {
+		return frameFlushMsg{}
+	})
+}
+
+func (m *AppModel) handleEngineEvent(ev engine.UIEvent) (tea.Model, tea.Cmd) {
+	switch ev.Kind {
+	case engine.UIEventQuit:
+		return m, tea.Quit
+
+	case engine.UIEventSessionCreated:
+		m.ensureView(ev.Session)
+		if m.secondarySession == "" && ev.Session != m.activeSession {
+			m.secondarySession = ev.Session
+		}
+		m.relayout()
+
+	case engine.UIEventSessionSwitch:
+		m.ensureView(ev.Session)
+		m.activeSession = ev.Session
+		m.syncPasswordMode()
+		m.relayout()
+
+	case engine.UIEventLine:
+		sv := m.ensureView(ev.Session)
+		sv.scroll.Append(ev.Raw)
+		if m.isVisibleSession(ev.Session) {
+			return m, m.armFlush()
+		}
+
+	case engine.UIEventComms:
+		sv := m.ensureView(ev.Session)
+		sv.comms = append(sv.comms, ev.Raw)
+		if len(sv.comms) > 500 {
+			sv.comms = sv.comms[len(sv.comms)-500:]
+		}
+
+	case engine.UIEventStateChange:
+		sv := m.ensureView(ev.Session)
+		sv.connected = ev.Connected
+		sv.vitals = ev.Vitals
+
+	case engine.UIEventQueueUpdate:
+		sv := m.ensureView(ev.Session)
+		sv.queue = ev.Queue
+
+	case engine.UIEventMapStyle:
+		sv := m.ensureView(ev.Session)
+		sv.mapStyle = ev.MapStyle
+		sv.cachedMapVnum = ""
+		m.defaultMapStyle = ev.MapStyle
+		m.saveLayout()
+
+	case engine.UIEventTileZoom:
+		if ev.TileZoom >= 12 && ev.TileZoom <= 64 {
+			m.tileZoom = ev.TileZoom
+			for _, sv := range m.views {
+				sv.cachedMapVnum = ""
+			}
+			m.saveLayout()
+		}
+
+	case engine.UIEventAIDrawer:
+		sv := m.ensureView(ev.Session)
+		sv.aiEntries = ev.DrawerEntries
+		if !m.showAIDrawer && len(ev.DrawerEntries) > 0 {
+			m.showAIDrawer = true
+			m.relayout()
+		}
+
+	case engine.UIEventAIPending:
+		m.pendingAI = ev.PendingAI
+		m.relayout()
+
+	case engine.UIEventImage:
+		if ev.ImagePath == "" {
+			m.previewImage = nil
+			m.previewPath = ""
+		} else if img, err := graphics.LoadImage(ev.ImagePath); err == nil {
+			m.previewImage = img
+			m.previewPath = ev.ImagePath
+		}
+
+	case engine.UIEventPasswordMode:
+		sv := m.ensureView(ev.Session)
+		sv.passwordMode = ev.PasswordOn
+		if ev.Session == m.activeSession {
+			m.syncPasswordMode()
+		}
+	}
+	return m, nil
+}
+
+func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if m.showBigMap {
+		switch key {
+		case "esc", "f8", "q":
+			m.showBigMap = false
+			return m, nil
+		case "t":
+			sv := m.ensureView(m.activeSession)
+			if sv.mapStyle == atlas.MapStyleTiles {
+				sv.mapStyle = atlas.MapStyleAuto
+			} else {
+				sv.mapStyle = atlas.MapStyleTiles
+			}
+			sv.cachedMapVnum = ""
+			m.defaultMapStyle = sv.mapStyle
+			m.saveLayout()
+			return m, nil
+		case "+", "=":
+			m.tileZoom = clampInt(m.tileZoom+6, 12, 64)
+			m.ensureView(m.activeSession).cachedMapVnum = ""
+			m.saveLayout()
+			return m, nil
+		case "-", "_":
+			m.tileZoom = clampInt(m.tileZoom-6, 12, 64)
+			m.ensureView(m.activeSession).cachedMapVnum = ""
+			m.saveLayout()
+			return m, nil
+		}
+	}
+	if m.previewImage != nil && key == "esc" {
+		m.previewImage = nil
+		m.previewPath = ""
+		return m, nil
+	}
+
+	switch key {
+	case "ctrl+q":
+		return m, tea.Quit
+
+	case "ctrl+c":
+		if m.input.Value() != "" {
+			m.input.Reset()
+			return m, nil
+		}
+		return m, tea.Quit
+
+	// Global instant AI panic kill-switch!
+	case "ctrl+x":
+		return m, func() tea.Msg {
+			m.mgr.KillAI()
+			return nil
+		}
+
+	case "alt+y":
+		if len(m.pendingAI) > 0 && m.mgr.AI != nil {
+			return m, func() tea.Msg {
+				_, _ = m.mgr.AI.Guardrails.Approve("")
+				return nil
+			}
+		}
+		return m, nil
+
+	case "alt+n":
+		if len(m.pendingAI) > 0 && m.mgr.AI != nil {
+			return m, func() tea.Msg {
+				m.mgr.AI.Guardrails.Deny("")
+				return nil
+			}
+		}
+		return m, nil
+
+	case "f2":
+		m.showLeftSidebar = !m.showLeftSidebar
+		m.relayout()
+		m.saveLayout()
+		return m, nil
+
+	case "f3":
+		m.showRightSidebar = !m.showRightSidebar
+		m.relayout()
+		m.saveLayout()
+		return m, nil
+
+	case "f4":
+		m.showComms = !m.showComms
+		m.relayout()
+		m.saveLayout()
+		return m, nil
+
+	case "f5":
+		m.showAIDrawer = !m.showAIDrawer
+		m.relayout()
+		m.saveLayout()
+		return m, nil
+
+	case "f6":
+		m.splitMode = !m.splitMode
+		if m.splitMode && (m.secondarySession == "" || m.secondarySession == m.activeSession) {
+			m.pickSecondarySession()
+		}
+		m.relayout()
+		return m, nil
+
+	case "f7":
+		if m.splitMode {
+			m.cycleSecondarySession()
+			m.relayout()
+		}
+		return m, nil
+
+	case "f8":
+		m.showBigMap = !m.showBigMap
+		return m, nil
+
+	case "alt+s":
+		if m.splitMode && m.secondarySession != "" {
+			m.activeSession, m.secondarySession = m.secondarySession, m.activeSession
+			target := m.activeSession
+			m.syncPasswordMode()
+			m.relayout()
+			return m, func() tea.Msg {
+				m.mgr.SetActive(target)
+				return nil
+			}
+		}
+		return m, nil
+
+	case "alt+left":
+		return m, m.switchTabDelta(-1)
+
+	case "alt+right":
+		return m, m.switchTabDelta(1)
+
+	case "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9":
+		idx := int(key[len(key)-1] - '1')
+		names := m.mgr.SessionNames()
+		if idx >= 0 && idx < len(names) {
+			target := names[idx]
+			m.activeSession = target
+			m.syncPasswordMode()
+			m.relayout()
+			return m, func() tea.Msg {
+				m.mgr.SetActive(target)
+				return nil
+			}
+		}
+		return m, nil
+
+	case "pgup":
+		if sv := m.views[m.activeSession]; sv != nil {
+			sv.scroll.PageUp()
+		}
+		return m, nil
+
+	case "pgdown":
+		if sv := m.views[m.activeSession]; sv != nil {
+			sv.scroll.PageDown()
+		}
+		return m, nil
+
+	case "shift+home":
+		if sv := m.views[m.activeSession]; sv != nil {
+			sv.scroll.GotoTop()
+		}
+		return m, nil
+
+	case "shift+end":
+		if sv := m.views[m.activeSession]; sv != nil {
+			sv.scroll.GotoBottom()
+		}
+		return m, nil
+
+	case "up":
+		m.navigateHistory(-1)
+		return m, nil
+
+	case "down":
+		m.navigateHistory(1)
+		return m, nil
+
+	case "enter":
+		val := m.input.Value()
+		sv := m.ensureView(m.activeSession)
+		if strings.TrimSpace(val) != "" && !sv.passwordMode {
+			if len(sv.history) == 0 || sv.history[len(sv.history)-1] != val {
+				sv.history = append(sv.history, val)
+				if len(sv.history) > 500 {
+					sv.history = sv.history[1:]
+				}
+			}
+		}
+		sv.histIdx = -1
+		m.input.Reset()
+
+		target := m.activeSession
+		return m, func() tea.Msg {
+			if ses, ok := m.mgr.Session(target); ok {
+				ses.HandleInput(val)
+			}
+			return nil
+		}
+	}
+
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(msg)
+	return m, cmd
+}
+
+func (m *AppModel) navigateHistory(delta int) {
+	sv := m.ensureView(m.activeSession)
+	if len(sv.history) == 0 {
+		return
+	}
+	if sv.histIdx == -1 {
+		if delta < 0 {
+			sv.histIdx = len(sv.history) - 1
+		} else {
+			return
+		}
+	} else {
+		sv.histIdx += delta
+		if sv.histIdx < 0 {
+			sv.histIdx = 0
+		}
+		if sv.histIdx >= len(sv.history) {
+			sv.histIdx = -1
+			m.input.Reset()
+			return
+		}
+	}
+	m.input.SetValue(sv.history[sv.histIdx])
+	m.input.CursorEnd()
+}
+
+func (m *AppModel) switchTabDelta(delta int) tea.Cmd {
+	names := m.mgr.SessionNames()
+	if len(names) <= 1 {
+		return nil
+	}
+	cur := 0
+	for i, n := range names {
+		if n == m.activeSession {
+			cur = i
+			break
+		}
+	}
+	next := (cur + delta + len(names)) % len(names)
+	target := names[next]
+	m.activeSession = target
+	m.syncPasswordMode()
+	m.relayout()
+	return func() tea.Msg {
+		m.mgr.SetActive(target)
+		return nil
+	}
+}
+
+func (m *AppModel) pickSecondarySession() {
+	for _, n := range m.mgr.SessionNames() {
+		if n != m.activeSession {
+			m.secondarySession = n
+			return
+		}
+	}
+	m.secondarySession = m.activeSession
+}
+
+func (m *AppModel) cycleSecondarySession() {
+	names := m.mgr.SessionNames()
+	if len(names) <= 1 {
+		return
+	}
+	cur := 0
+	for i, n := range names {
+		if n == m.secondarySession {
+			cur = i
+			break
+		}
+	}
+	for step := 1; step <= len(names); step++ {
+		cand := names[(cur+step)%len(names)]
+		if cand != m.activeSession {
+			m.secondarySession = cand
+			return
+		}
+	}
+}
+
+func (m *AppModel) isVisibleSession(name string) bool {
+	if name == m.activeSession {
+		return true
+	}
+	return m.splitMode && name == m.secondarySession
+}
+
+func (m *AppModel) syncPasswordMode() {
+	sv := m.ensureView(m.activeSession)
+	if sv.passwordMode {
+		m.input.EchoMode = textinput.EchoPassword
+		m.input.EchoCharacter = '•'
+	} else {
+		m.input.EchoMode = textinput.EchoNormal
+	}
+}
+
+func (m *AppModel) sidebarWidths() (leftW, rightW, aiW int) {
+	if m.width < 90 {
+		return 0, 0, 0
+	}
+	if m.showLeftSidebar {
+		leftW = clampInt(m.leftWidth, 14, 60)
+	}
+	if m.showRightSidebar {
+		rightW = clampInt(m.rightWidth, 14, 60)
+	}
+	if m.showAIDrawer && m.width >= 110 {
+		aiW = clampInt(m.aiWidth, 16, 60)
+	}
+	if m.width-leftW-rightW-aiW < 30 {
+		rightW = 0
+		if m.width-leftW-aiW < 30 {
+			leftW = 0
+		}
+	}
+	return leftW, rightW, aiW
+}
+
+func (m *AppModel) confirmHeight() int {
+	if len(m.pendingAI) > 0 {
+		return 1
+	}
+	return 0
+}
+
+func (m *AppModel) effectiveMapHeight(bodyH int) int {
+	maxH := max(6, bodyH-8)
+	return clampInt(m.mapHeight, 3, maxH)
+}
+
+func (m *AppModel) relayout() {
+	if m.width <= 0 || m.height <= 0 {
+		return
+	}
+	leftW, rightW, aiW := m.sidebarWidths()
+	centerW := max(20, m.width-leftW-rightW-aiW)
+
+	commsH := 0
+	if m.showComms {
+		commsH = 6
+	}
+	confirmH := 0
+	if len(m.pendingAI) > 0 {
+		confirmH = 1
+	}
+	bodyH := max(5, m.height-1-commsH-confirmH-1-2)
+
+	m.input.SetWidth(max(10, m.width-6))
+
+	if m.splitMode && m.secondarySession != "" && m.secondarySession != m.activeSession {
+		pane1W := max(10, centerW/2-2)
+		pane2W := max(10, centerW-centerW/2-2)
+		sv1 := m.ensureView(m.activeSession)
+		sv2 := m.ensureView(m.secondarySession)
+		sv1.scroll.SetSize(pane1W, max(1, bodyH-3))
+		sv2.scroll.SetSize(pane2W, max(1, bodyH-3))
+	} else {
+		sv := m.ensureView(m.activeSession)
+		sv.scroll.SetSize(max(10, centerW-2), max(1, bodyH-2))
+	}
+}
+
+func (m *AppModel) View() tea.View {
+	if m.width <= 0 || m.height <= 0 {
+		v := tea.NewView("Initializing Abacura...")
+		v.AltScreen = true
+		return v
+	}
+
+	if m.showBigMap {
+		return m.renderBigMapModal()
+	}
+
+	leftW, rightW, aiW := m.sidebarWidths()
+	centerW := max(20, m.width-leftW-rightW-aiW)
+	commsH := 0
+	if m.showComms {
+		commsH = 6
+	}
+	confirmH := 0
+	if len(m.pendingAI) > 0 {
+		confirmH = 1
+	}
+	bodyH := max(5, m.height-1-commsH-confirmH-1-2)
+
+	var sections []string
+	sections = append(sections, m.renderTabBar())
+
+	if m.showComms {
+		sections = append(sections, m.renderCommsBar(commsH))
+	}
+
+	var rowParts []string
+	if leftW > 0 {
+		rowParts = append(rowParts, m.renderLeftSidebar(leftW, bodyH))
+	}
+	rowParts = append(rowParts, m.renderCenterOutput(centerW, bodyH))
+	if rightW > 0 {
+		rowParts = append(rowParts, m.renderRightSidebar(rightW, bodyH))
+	}
+	if aiW > 0 {
+		rowParts = append(rowParts, m.renderAIDrawer(aiW, bodyH))
+	}
+	sections = append(sections, lipgloss.JoinHorizontal(lipgloss.Top, rowParts...))
+
+	if len(m.pendingAI) > 0 {
+		sections = append(sections, m.renderConfirmBar())
+	}
+	sections = append(sections, m.renderStatusBar())
+	sections = append(sections, m.styles.InputBox.Width(m.width).MaxHeight(2).Render(m.input.View()))
+
+	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
+	v := tea.NewView(content)
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	v.WindowTitle = fmt.Sprintf("Abacura Go [%s]", m.activeSession)
+
+	// Native Kitty/Sixel/HalfBlock image overlays via Bubble Tea v2 View.Images!
+	var viewImages []tea.Image
+	if rightW > 0 {
+		sv := m.ensureView(m.activeSession)
+		if sv.mapStyle == atlas.MapStyleTiles && sv.cachedMapImg != nil {
+			mapX := leftW + centerW + 2
+			mapY := 1 + commsH + 2
+			innerW := max(10, rightW-4)
+			mapH := m.effectiveMapHeight(bodyH)
+			clip := image.Rect(mapX, mapY, mapX+innerW, mapY+mapH)
+			viewImages = append(viewImages, tea.Image{
+				Image:  sv.cachedMapImg,
+				Key:    sv.cachedMapKey,
+				X:      mapX,
+				Y:      mapY,
+				Width:  innerW,
+				Height: mapH,
+				Clip:   &clip,
+			})
+		}
+	}
+	if m.previewImage != nil && (m.gfxProtocol == graphics.ProtocolKitty || m.gfxProtocol == graphics.ProtocolSixel) {
+		imgW := min(40, max(10, centerW-4))
+		imgH := min(16, max(6, bodyH-4))
+		viewImages = append(viewImages, graphics.NativeTeaImage(m.previewImage, leftW+2, 2+commsH, imgW, imgH))
+	}
+	if len(viewImages) > 0 {
+		v.Images = viewImages
+	}
+	return v
+}
+
+func (m *AppModel) renderConfirmBar() string {
+	act := m.pendingAI[0]
+	msg := fmt.Sprintf("AI CONFIRM (%d pending): %s  [Alt+Y Approve | Alt+N Deny | Ctrl+X Kill]",
+		len(m.pendingAI), act.Summary)
+	return m.styles.ConfirmBar.Width(m.width).MaxWidth(m.width).MaxHeight(1).Render(truncate(msg, max(1, m.width-2)))
+}
+
+func (m *AppModel) renderBigMapModal() tea.View {
+	sv := m.ensureView(m.activeSession)
+	mapW := max(10, m.width-4)
+	mapH := max(5, m.height-4)
+	modeLabel := string(sv.mapStyle)
+	if modeLabel == "" {
+		modeLabel = "auto"
+	}
+	header := m.styles.SidebarTitle.Render(fmt.Sprintf("Atlas Map [%s] %s (%s) [%s %dpx] — t:Tiles  +/-:Zoom  F8/Esc:Close",
+		sv.vitals.RoomVnum, sv.vitals.RoomName, sv.vitals.AreaName, modeLabel, m.tileZoom))
+
+	body := m.styles.Muted.Render("(No mapped room vnum yet — move rooms or run `abacura import`)")
+	var modalImages []tea.Image
+	if ses, ok := m.mgr.Session(m.activeSession); ok && ses.World() != nil && sv.vitals.RoomVnum != "" {
+		if sv.mapStyle == atlas.MapStyleTiles {
+			key := fmt.Sprintf("bigmap-%s-%s-%d-%dx%d-%d", m.activeSession, sv.vitals.RoomVnum, ses.World().Version(), mapW, mapH, m.tileZoom)
+			if m.bigMapKey != key || m.bigMapImg == nil {
+				m.bigMapImg = ses.World().RenderTileImage(sv.vitals.RoomVnum, mapW, mapH, m.tileZoom)
+				m.bigMapKey = key
+			}
+			if m.bigMapImg != nil {
+				body = strings.Repeat("\n", max(0, mapH-1))
+				clip := image.Rect(2, 2, 2+mapW, 2+mapH)
+				modalImages = []tea.Image{{
+					Image:  m.bigMapImg,
+					Key:    key,
+					X:      2,
+					Y:      2,
+					Width:  mapW,
+					Height: mapH,
+					Clip:   &clip,
+				}}
+			}
+		} else {
+			rendered := ses.World().RenderMap(sv.vitals.RoomVnum, mapW, mapH, sv.mapStyle, sv.vitals.Wilderness)
+			if rendered != "" {
+				body = rendered
+			}
+		}
+	}
+
+	content := m.styles.ModalBox.Width(m.width).Height(m.height).MaxHeight(m.height).Render(header + "\n" + body)
+	v := tea.NewView(content)
+	v.AltScreen = true
+	v.WindowTitle = fmt.Sprintf("Abacura Map [%s]", m.activeSession)
+	if len(modalImages) > 0 {
+		v.Images = modalImages
+	}
+	return v
+}
+
+func (m *AppModel) renderTabBar() string {
+	names := m.mgr.SessionNames()
+	var tabs []string
+	for i, name := range names {
+		sv := m.ensureView(name)
+		ses, _ := m.mgr.Session(name)
+		dot := m.styles.Disconnected.Render("○")
+		if sv.connected {
+			dot = m.styles.Connected.Render("●")
+		}
+		label := fmt.Sprintf("%d:%s %s", i+1, dot, name)
+		if sv.vitals.InCombat {
+			label += " " + m.styles.CombatBadge.Render("⚔")
+		}
+		if ses != nil && name != m.activeSession {
+			if unread := ses.UnreadCount(); unread > 0 {
+				label += " " + m.styles.TabBadge.Render(fmt.Sprintf("+%d", unread))
+			}
+		}
+		if name == m.activeSession {
+			tabs = append(tabs, m.styles.TabActive.Render(label))
+		} else {
+			tabs = append(tabs, m.styles.TabInactive.Render(label))
+		}
+	}
+	rightHints := m.styles.Muted.Render(" F2:L F3:R F4:Comms F5:AI F6:Split F8:Map Ctrl+X:KillAI ")
+	left := strings.Join(tabs, " ")
+	leftW := lipgloss.Width(left)
+	rightW := lipgloss.Width(rightHints)
+	var bar string
+	if leftW+rightW+1 <= m.width {
+		bar = left + strings.Repeat(" ", m.width-leftW-rightW) + rightHints
+	} else {
+		bar = left
+	}
+	return m.styles.TabBar.Width(m.width).MaxWidth(m.width).MaxHeight(1).Render(bar)
+}
+
+func (m *AppModel) renderCommsBar(height int) string {
+	sv := m.ensureView(m.activeSession)
+	innerH := max(1, height-2)
+	start := max(0, len(sv.comms)-innerH)
+	lines := sv.comms[start:]
+	body := strings.Join(lines, "\n")
+	if body == "" {
+		body = m.styles.Muted.Render("(No channel messages yet)")
+	}
+	return m.styles.CommsBox.Width(m.width).Height(height).MaxHeight(height).Render(body)
+}
+
+func (m *AppModel) renderCenterOutput(width, height int) string {
+	// If HalfBlock fallback image preview is active, render it cleanly at the top of center pane.
+	if m.previewImage != nil && m.gfxProtocol == graphics.ProtocolHalfBlock {
+		imgW := max(8, width-4)
+		imgH := max(4, height-4)
+		hdr := m.styles.SidebarTitle.Render(fmt.Sprintf("Image: %s (Esc to close)", truncate(m.previewPath, max(8, imgW-24))))
+		rendered := graphics.RenderHalfBlock(m.previewImage, imgW, imgH)
+		return m.styles.PaneActive.Width(width).Height(height).MaxHeight(height).Render(hdr + "\n" + rendered)
+	}
+
+	if m.splitMode && m.secondarySession != "" && m.secondarySession != m.activeSession {
+		w1 := width / 2
+		w2 := width - w1
+		sv1 := m.ensureView(m.activeSession)
+		sv2 := m.ensureView(m.secondarySession)
+		hdr1 := m.styles.SidebarTitle.Render(truncate(fmt.Sprintf("● %s (active)", m.activeSession), max(4, w1-2)))
+		hdr2 := m.styles.Muted.Render(truncate(fmt.Sprintf("○ %s (split - F7/Alt+S)", m.secondarySession), max(4, w2-2)))
+		p1 := m.styles.PaneActive.Width(w1).Height(height).MaxHeight(height).Render(hdr1 + "\n" + sv1.scroll.View())
+		p2 := m.styles.PaneBorder.Width(w2).Height(height).MaxHeight(height).Render(hdr2 + "\n" + sv2.scroll.View())
+		return lipgloss.JoinHorizontal(lipgloss.Top, p1, p2)
+	}
+
+	sv := m.ensureView(m.activeSession)
+	return m.styles.PaneActive.Width(width).Height(height).MaxHeight(height).Render(sv.scroll.View())
+}
+
+func (m *AppModel) sidebarStyle(target string) lipgloss.Style {
+	if m.dragTarget == target {
+		return m.styles.SidebarDrag
+	}
+	return m.styles.Sidebar
+}
+
+func (m *AppModel) renderLeftSidebar(width, height int) string {
+	innerW := max(10, width-4)
+	box := m.sidebarStyle("left").Width(width).Height(height).MaxHeight(height)
+
+	if ses, ok := m.mgr.Session(m.activeSession); ok {
+		if pr, ok := ses.Adapter.(mud.PanelRenderer); ok {
+			if custom := pr.RenderLeftPanel(innerW); custom != "" {
+				return box.Render(custom)
+			}
+		}
+	}
+
+	sv := m.ensureView(m.activeSession)
+	v := sv.vitals
+	var b strings.Builder
+
+	b.WriteString(m.styles.SidebarTitle.Render("Character") + "\n")
+	if v.Name != "" {
+		fmt.Fprintf(&b, "%s\n", v.Name)
+		if v.Class != "" || v.Level > 0 {
+			fmt.Fprintf(&b, "%s [L%d]\n", v.Class, v.Level)
+		}
+	} else {
+		b.WriteString(m.styles.Muted.Render("(no GMCP/MSDP data)") + "\n")
+	}
+
+	b.WriteString("\n" + m.styles.SidebarTitle.Render("Vitals") + "\n")
+	b.WriteString(renderGauge("HP", v.HP, v.HPMax, innerW, "#9ece6a") + "\n")
+	b.WriteString(renderGauge("MP", v.MP, v.MPMax, innerW, "#7aa2f7") + "\n")
+	b.WriteString(renderGauge("SP", v.SP, v.SPMax, innerW, "#e0af68") + "\n")
+
+	if v.InCombat {
+		b.WriteString("\n" + m.styles.CombatBadge.Render("⚔ Combat") + "\n")
+		fmt.Fprintf(&b, "%s (%d%%)\n", truncate(v.Opponent, innerW-6), v.OpponentPct)
+	}
+
+	if v.RoomName != "" || v.AreaName != "" {
+		b.WriteString("\n" + m.styles.SidebarTitle.Render("Location") + "\n")
+		if v.AreaName != "" {
+			fmt.Fprintf(&b, "%s\n", truncate(v.AreaName, innerW))
+		}
+		if v.RoomName != "" {
+			fmt.Fprintf(&b, "%s", truncate(v.RoomName, innerW))
+			if v.RoomVnum != "" {
+				fmt.Fprintf(&b, " [%s]", v.RoomVnum)
+			}
+			b.WriteString("\n")
+		}
+	}
+
+	return box.Render(b.String())
+}
+
+func (m *AppModel) renderRightSidebar(width, height int) string {
+	sv := m.ensureView(m.activeSession)
+	innerW := max(10, width-4)
+	box := m.sidebarStyle("right").Width(width).Height(height).MaxHeight(height)
+	var b strings.Builder
+
+	ses, hasSes := m.mgr.Session(m.activeSession)
+	if hasSes && ses.World() != nil {
+		mapH := m.effectiveMapHeight(height)
+		worldVer := ses.World().Version()
+		var mapBody string
+		if sv.vitals.RoomVnum != "" {
+			if sv.cachedMapVnum != sv.vitals.RoomVnum || sv.cachedMapStyle != sv.mapStyle ||
+				sv.cachedMapW != innerW || sv.cachedMapH != mapH || sv.cachedMapVersion != worldVer || sv.cachedMapZoom != m.tileZoom {
+				if sv.mapStyle == atlas.MapStyleTiles {
+					sv.cachedMapImg = ses.World().RenderTileImage(sv.vitals.RoomVnum, innerW, mapH, m.tileZoom)
+					sv.cachedMapKey = fmt.Sprintf("map-%s-%d-%dx%d-%d", sv.vitals.RoomVnum, worldVer, innerW, mapH, m.tileZoom)
+					sv.cachedMapStr = ""
+				} else {
+					sv.cachedMapImg = nil
+					sv.cachedMapKey = ""
+					sv.cachedMapStr = ses.World().RenderMap(sv.vitals.RoomVnum, innerW, mapH, sv.mapStyle, sv.vitals.Wilderness)
+				}
+				sv.cachedMapVnum = sv.vitals.RoomVnum
+				sv.cachedMapStyle = sv.mapStyle
+				sv.cachedMapW = innerW
+				sv.cachedMapH = mapH
+				sv.cachedMapVersion = worldVer
+				sv.cachedMapZoom = m.tileZoom
+			}
+			b.WriteString(m.styles.SidebarTitle.Render(fmt.Sprintf("Map [%s] (F8)", sv.vitals.RoomVnum)) + "\n")
+			if sv.mapStyle == atlas.MapStyleTiles && sv.cachedMapImg != nil {
+				// Leave blank space for native Bubble Tea v2 tea.Image overlay.
+				mapBody = ""
+			} else if sv.cachedMapStr != "" {
+				mapBody = sv.cachedMapStr
+			} else {
+				mapBody = m.styles.Muted.Render("(unmapped — move/import)")
+			}
+		} else {
+			sv.cachedMapImg = nil
+			b.WriteString(m.styles.SidebarTitle.Render("Map (F8)") + "\n")
+			mapBody = m.styles.Muted.Render(fmt.Sprintf("(%d rooms loaded)", ses.World().RoomCount()))
+		}
+		// Pad/clamp map box to exact mapH rows so the vertical drag handle stays aligned!
+		b.WriteString(lipgloss.NewStyle().Width(innerW).Height(mapH).MaxHeight(mapH).Render(mapBody) + "\n")
+		handleText := makeMapDivider(innerW)
+		if m.dragTarget == "map" {
+			b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#e0af68")).Render(handleText) + "\n")
+		} else {
+			b.WriteString(m.styles.Muted.Render(handleText) + "\n")
+		}
+	}
+
+	if hasSes {
+		if pr, ok := ses.Adapter.(mud.PanelRenderer); ok {
+			if custom := pr.RenderRightPanel(innerW); custom != "" {
+				b.WriteString(custom + "\n")
+			}
+		}
+	}
+
+	b.WriteString(m.styles.SidebarTitle.Render("Task Queue") + "\n")
+	if len(sv.queue.Tasks) == 0 {
+		b.WriteString(m.styles.Muted.Render("(idle)") + "\n")
+	} else {
+		for i, t := range sv.queue.Tasks {
+			if i >= 6 {
+				fmt.Fprintf(&b, "... +%d more\n", len(sv.queue.Tasks)-6)
+				break
+			}
+			fmt.Fprintf(&b, "[%-5s] %s\n", truncate(t.Queue, 5), truncate(t.Cmd, max(4, innerW-8)))
+		}
+	}
+
+	return box.Render(b.String())
+}
+
+func (m *AppModel) renderAIDrawer(width, height int) string {
+	sv := m.ensureView(m.activeSession)
+	innerW := max(12, width-4)
+	box := m.sidebarStyle("ai").Width(width).Height(height).MaxHeight(height)
+
+	mode := "read-only"
+	if m.mgr.AI != nil {
+		mode = string(m.mgr.AI.Guardrails.Mode(m.activeSession))
+	}
+
+	var b strings.Builder
+	b.WriteString(m.styles.SidebarTitle.Render("AI Copilot") + "\n")
+	b.WriteString(m.styles.Muted.Render(fmt.Sprintf("Mode: %s | Ctrl+X: Kill", mode)) + "\n\n")
+
+	if len(sv.aiEntries) == 0 {
+		b.WriteString(m.styles.Muted.Render("Try:\n#ai <question>\n#ai digest comms\n#ai author heal.lua ...\n#ai mode confirm\n#ai agent start <goal>"))
+	} else {
+		start := max(0, len(sv.aiEntries)-8)
+		for _, e := range sv.aiEntries[start:] {
+			prefix := "AI"
+			switch e.Role {
+			case "user":
+				prefix = "You"
+			case "digest":
+				prefix = "Digest"
+			case "system":
+				prefix = "Sys"
+			}
+			fmt.Fprintf(&b, "%s %s\n\n", m.styles.SidebarTitle.Render("["+prefix+"]"), truncate(e.Text, max(20, innerW*4)))
+		}
+	}
+	return box.Render(b.String())
+}
+
+func (m *AppModel) renderStatusBar() string {
+	sv := m.ensureView(m.activeSession)
+	conn := "DISCONNECTED"
+	if sv.connected {
+		conn = "CONNECTED"
+	}
+	aiMode := "ro"
+	if m.mgr.AI != nil {
+		switch m.mgr.AI.Guardrails.Mode(m.activeSession) {
+		case "confirm":
+			aiMode = "confirm"
+		case "autonomous":
+			aiMode = "AUTO"
+		}
+	}
+	left := fmt.Sprintf("Session: %s [%s] | AI:%s | Lines: %d | Scroll: %d%%",
+		m.activeSession, conn, aiMode, sv.scroll.LineCount(), sv.scroll.ScrollPercent())
+	right := "Alt+1..9:Tab  ##:Lua  #ai  #help"
+	innerW := max(1, m.width-2)
+	var line string
+	if lipgloss.Width(left)+lipgloss.Width(right)+1 <= innerW {
+		line = left + strings.Repeat(" ", innerW-lipgloss.Width(left)-lipgloss.Width(right)) + right
+	} else {
+		line = truncate(left, innerW)
+	}
+	return m.styles.StatusBar.Width(m.width).MaxWidth(m.width).MaxHeight(1).Render(line)
+}
+
+func renderGauge(label string, cur, maxVal, barWidth int, hex string) string {
+	if maxVal <= 0 {
+		return fmt.Sprintf("%s: --", label)
+	}
+	pct := float64(cur) / float64(maxVal)
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 1 {
+		pct = 1
+	}
+	w := max(6, barWidth-12)
+	filled := int(pct * float64(w))
+	bar := lipgloss.NewStyle().Foreground(lipgloss.Color(hex)).Render(strings.Repeat("█", filled)) +
+		lipgloss.NewStyle().Foreground(lipgloss.Color("#3b4261")).Render(strings.Repeat("░", w-filled))
+	return fmt.Sprintf("%s %s %d%%", label, bar, int(pct*100))
+}
+
+func truncate(s string, maxLen int) string {
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+	if maxLen <= 1 {
+		return s[:maxLen]
+	}
+	return s[:maxLen-1] + "…"
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func makeMapDivider(width int) string {
+	const label = " ↕ "
+	if width <= len(label) {
+		return strings.Repeat("─", max(1, width))
+	}
+	side := (width - len(label)) / 2
+	right := width - len(label) - side
+	return strings.Repeat("─", side) + label + strings.Repeat("─", right)
+}

@@ -1,0 +1,439 @@
+package automation
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	DefaultQueuePriority = 50
+	DefaultTaskDuration  = time.Second
+)
+
+// QueuePolicy defines a named command queue's priority and insertability predicate.
+type QueuePolicy struct {
+	Name        string
+	Priority    int
+	InsertCheck func() bool
+}
+
+func (qp QueuePolicy) canInsert() bool {
+	if qp.InsertCheck == nil {
+		return true
+	}
+	return qp.InsertCheck()
+}
+
+// Task is a single queued command with priority, delay, duration, timeout, and chaining.
+type Task struct {
+	ID          uint64
+	Cmd         string
+	Queue       string
+	Priority    int
+	Duration    time.Duration
+	Delay       time.Duration
+	Timeout     time.Duration
+	Exclusive   bool
+	QueuedAt    time.Time
+	InsertCheck func() bool
+	WaitPrior   *Task
+	Inserted    bool
+	Tag         string // e.g., "user", "lua", "ai"
+}
+
+// RemainingDelay returns how long until this task's initial delay expires.
+func (t *Task) RemainingDelay(now time.Time) time.Duration {
+	if t.Delay <= 0 {
+		return 0
+	}
+	rem := t.QueuedAt.Add(t.Delay).Sub(now)
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+// TimedOut reports whether this task exceeded its timeout.
+func (t *Task) TimedOut(now time.Time) bool {
+	return t.Timeout > 0 && now.Sub(t.QueuedAt) > t.Timeout
+}
+
+// TaskSnapshot is an immutable view of the queue for TUI widgets and AI tools.
+type TaskSnapshot struct {
+	Tasks            []Task
+	NextCommandDelay time.Duration
+}
+
+// TaskQueue manages prioritized MUD commands using event-driven timers (zero polling!).
+type TaskQueue struct {
+	mu              sync.Mutex
+	nextID          atomic.Uint64
+	queues          map[string]QueuePolicy
+	tasks           []*Task
+	nextCommandTime time.Time
+	inserter        func(cmd string, tag string)
+	onChange        func(TaskSnapshot)
+	wakeup          chan struct{}
+}
+
+// NewTaskQueue creates an event-driven priority task queue.
+func NewTaskQueue(inserter func(cmd string, tag string), onChange func(TaskSnapshot)) *TaskQueue {
+	tq := &TaskQueue{
+		queues: map[string]QueuePolicy{
+			"priority": {Name: "priority", Priority: 10},
+			"heal":     {Name: "heal", Priority: 20},
+			"combat":   {Name: "combat", Priority: 30},
+			"nco":      {Name: "nco", Priority: 40},
+			"any":      {Name: "any", Priority: 50},
+			"move":     {Name: "move", Priority: 60},
+		},
+		inserter: inserter,
+		onChange: onChange,
+		wakeup:   make(chan struct{}, 1),
+	}
+	return tq
+}
+
+// Run processes queued tasks using exact timer wakeups until ctx is cancelled.
+// Unlike the Python 100Hz poller, this sleeps with zero CPU usage when idle.
+func (tq *TaskQueue) Run(ctx context.Context) {
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	for {
+		nextWait := tq.Step(time.Now())
+		if nextWait > 0 {
+			timer.Reset(nextWait)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-tq.wakeup:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
+		}
+	}
+}
+
+// Notify wakes the queue runner (e.g., when combat state changes so an InsertCheck may flip true).
+func (tq *TaskQueue) Notify() {
+	select {
+	case tq.wakeup <- struct{}{}:
+	default:
+	}
+}
+
+// SetQueues replaces the queue policies and re-sorts pending tasks.
+func (tq *TaskQueue) SetQueues(policies map[string]QueuePolicy) {
+	tq.mu.Lock()
+	tq.queues = make(map[string]QueuePolicy, len(policies))
+	for k, v := range policies {
+		v.Name = k
+		tq.queues[k] = v
+	}
+	tq.sortLocked()
+	tq.mu.Unlock()
+	tq.Notify()
+}
+
+// Add enqueues a single task.
+func (tq *TaskQueue) Add(t Task) uint64 {
+	tq.mu.Lock()
+	if t.Queue == "" {
+		t.Queue = "any"
+	}
+	if t.Priority == 0 {
+		t.Priority = DefaultQueuePriority
+	}
+	if t.Duration < 0 {
+		t.Duration = 0
+	}
+	if t.Exclusive {
+		lower := strings.ToLower(t.Cmd)
+		for _, existing := range tq.tasks {
+			if strings.ToLower(existing.Cmd) == lower {
+				tq.mu.Unlock()
+				return existing.ID
+			}
+		}
+	}
+	t.ID = tq.nextID.Add(1)
+	t.QueuedAt = time.Now()
+	t.Inserted = false
+	taskPtr := &t
+	tq.tasks = append(tq.tasks, taskPtr)
+	tq.sortLocked()
+	snap := tq.snapshotLocked(time.Now())
+	tq.mu.Unlock()
+
+	tq.emitChange(snap)
+	tq.Notify()
+	return taskPtr.ID
+}
+
+// AddChain enqueues tasks sequentially so each waits for the previous task to execute.
+func (tq *TaskQueue) AddChain(tasks ...Task) []uint64 {
+	tq.mu.Lock()
+	now := time.Now()
+	ids := make([]uint64, 0, len(tasks))
+	var prior *Task
+	for _, t := range tasks {
+		if t.Queue == "" {
+			t.Queue = "any"
+		}
+		if t.Priority == 0 {
+			t.Priority = DefaultQueuePriority
+		}
+		t.ID = tq.nextID.Add(1)
+		t.QueuedAt = now
+		t.Inserted = false
+		t.WaitPrior = prior
+		ptr := &t
+		tq.tasks = append(tq.tasks, ptr)
+		prior = ptr
+		ids = append(ids, ptr.ID)
+	}
+	tq.sortLocked()
+	snap := tq.snapshotLocked(now)
+	tq.mu.Unlock()
+
+	tq.emitChange(snap)
+	tq.Notify()
+	return ids
+}
+
+// Flush clears either all tasks (if queueName == "") or tasks in a specific queue.
+func (tq *TaskQueue) Flush(queueName string) int {
+	tq.mu.Lock()
+	removed := 0
+	if queueName == "" {
+		removed = len(tq.tasks)
+		tq.tasks = nil
+	} else {
+		lower := strings.ToLower(queueName)
+		drop := make(map[*Task]struct{})
+		for _, t := range tq.tasks {
+			if strings.ToLower(t.Queue) == lower {
+				drop[t] = struct{}{}
+			}
+		}
+		removed = len(drop)
+		tq.removeSetLocked(drop)
+	}
+	snap := tq.snapshotLocked(time.Now())
+	tq.mu.Unlock()
+
+	if removed > 0 {
+		tq.emitChange(snap)
+	}
+	return removed
+}
+
+// FlushByTag removes all pending tasks with the given tag (used by AI panic kill-switch!).
+func (tq *TaskQueue) FlushByTag(tag string) int {
+	tq.mu.Lock()
+	drop := make(map[*Task]struct{})
+	for _, t := range tq.tasks {
+		if t.Tag == tag {
+			drop[t] = struct{}{}
+		}
+	}
+	removed := len(drop)
+	if removed > 0 {
+		tq.removeSetLocked(drop)
+	}
+	snap := tq.snapshotLocked(time.Now())
+	tq.mu.Unlock()
+
+	if removed > 0 {
+		tq.emitChange(snap)
+	}
+	return removed
+}
+
+// Snapshot returns a copy of current queue state.
+func (tq *TaskQueue) Snapshot() TaskSnapshot {
+	tq.mu.Lock()
+	defer tq.mu.Unlock()
+	return tq.snapshotLocked(time.Now())
+}
+
+// Step executes any immediately ready tasks at `now` and returns the exact duration
+// until the next timed event (0 if nothing is waiting on a clock).
+func (tq *TaskQueue) Step(now time.Time) time.Duration {
+	type readyCmd struct {
+		cmd string
+		tag string
+	}
+	var toRun []readyCmd
+	var changed bool
+
+	tq.mu.Lock()
+
+	// Remove timed-out tasks first.
+	expired := make(map[*Task]struct{})
+	for _, t := range tq.tasks {
+		if t.TimedOut(now) {
+			expired[t] = struct{}{}
+		}
+	}
+	if len(expired) > 0 {
+		tq.removeSetLocked(expired)
+		changed = true
+	}
+
+	// Execute ready tasks while command cooldown allows.
+	for !now.Before(tq.nextCommandTime) {
+		idx := tq.findNextReadyLocked(now)
+		if idx < 0 {
+			break
+		}
+		t := tq.tasks[idx]
+		tq.tasks = append(tq.tasks[:idx], tq.tasks[idx+1:]...)
+		t.Inserted = true
+		changed = true
+		toRun = append(toRun, readyCmd{cmd: t.Cmd, tag: t.Tag})
+		if t.Duration > 0 {
+			tq.nextCommandTime = now.Add(t.Duration)
+		}
+	}
+
+	nextWait := tq.computeNextWakeupLocked(now)
+	var snap TaskSnapshot
+	if changed {
+		snap = tq.snapshotLocked(now)
+	}
+	inserter := tq.inserter
+	tq.mu.Unlock()
+
+	if inserter != nil {
+		for _, item := range toRun {
+			inserter(item.cmd, item.tag)
+		}
+	}
+	if changed {
+		tq.emitChange(snap)
+	}
+	return nextWait
+}
+
+func (tq *TaskQueue) queuePriorityLocked(name string) QueuePolicy {
+	if qp, ok := tq.queues[name]; ok {
+		return qp
+	}
+	return QueuePolicy{Name: name, Priority: DefaultQueuePriority}
+}
+
+func (tq *TaskQueue) sortLocked() {
+	sort.SliceStable(tq.tasks, func(i, j int) bool {
+		pi := tq.queuePriorityLocked(tq.tasks[i].Queue).Priority
+		pj := tq.queuePriorityLocked(tq.tasks[j].Queue).Priority
+		if pi != pj {
+			return pi < pj
+		}
+		if tq.tasks[i].Priority != tq.tasks[j].Priority {
+			return tq.tasks[i].Priority < tq.tasks[j].Priority
+		}
+		return tq.tasks[i].ID < tq.tasks[j].ID
+	})
+}
+
+func (tq *TaskQueue) findNextReadyLocked(now time.Time) int {
+	for i, t := range tq.tasks {
+		if t.RemainingDelay(now) > 0 {
+			continue
+		}
+		if !tq.queuePriorityLocked(t.Queue).canInsert() {
+			continue
+		}
+		if t.InsertCheck != nil && !t.InsertCheck() {
+			continue
+		}
+		if t.WaitPrior != nil && !t.WaitPrior.Inserted {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+func (tq *TaskQueue) computeNextWakeupLocked(now time.Time) time.Duration {
+	if len(tq.tasks) == 0 {
+		return 0
+	}
+	var earliest time.Duration
+	update := func(d time.Duration) {
+		if d <= 0 {
+			return
+		}
+		if earliest == 0 || d < earliest {
+			earliest = d
+		}
+	}
+	if tq.nextCommandTime.After(now) {
+		update(tq.nextCommandTime.Sub(now))
+	}
+	for _, t := range tq.tasks {
+		if rem := t.RemainingDelay(now); rem > 0 {
+			update(rem)
+		}
+		if t.Timeout > 0 {
+			remTimeout := t.QueuedAt.Add(t.Timeout).Sub(now)
+			update(remTimeout)
+		}
+	}
+	return earliest
+}
+
+func (tq *TaskQueue) removeSetLocked(drop map[*Task]struct{}) {
+	kept := tq.tasks[:0]
+	for _, t := range tq.tasks {
+		if _, ok := drop[t]; ok {
+			continue
+		}
+		if t.WaitPrior != nil {
+			if _, droppedPrior := drop[t.WaitPrior]; droppedPrior {
+				t.WaitPrior = nil
+			}
+		}
+		kept = append(kept, t)
+	}
+	tq.tasks = kept
+}
+
+func (tq *TaskQueue) snapshotLocked(now time.Time) TaskSnapshot {
+	out := make([]Task, len(tq.tasks))
+	for i, t := range tq.tasks {
+		out[i] = *t
+	}
+	var delay time.Duration
+	if tq.nextCommandTime.After(now) {
+		delay = tq.nextCommandTime.Sub(now)
+	}
+	return TaskSnapshot{
+		Tasks:            out,
+		NextCommandDelay: delay,
+	}
+}
+
+func (tq *TaskQueue) emitChange(snap TaskSnapshot) {
+	if tq.onChange != nil {
+		tq.onChange(snap)
+	}
+}

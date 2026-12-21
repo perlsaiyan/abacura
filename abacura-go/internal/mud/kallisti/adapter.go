@@ -1,0 +1,1198 @@
+package kallisti
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"charm.land/lipgloss/v2"
+
+	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
+)
+
+func init() {
+	mud.Register("kallisti", func() mud.Adapter {
+		return New()
+	})
+}
+
+// GroupMember represents one member in Kallisti's MSDP/GMCP group list.
+type GroupMember struct {
+	Name       string
+	Class      string
+	Level      int
+	Health     int
+	Mana       int
+	Stamina    int
+	Flags      string
+	IsLeader   bool
+	WithLeader bool
+}
+
+// State unifies Legends of Kallisti GMCP and MSDP telemetry into one typed structure.
+type State struct {
+	Name            string
+	Race            string
+	Class           string
+	Level           int
+	Remorts         int
+	LapsInClass     int
+	Alignment       int
+	Position        string
+	Stance          string
+	Str, Int, Wis   int
+	Dex, Con, Luk   int
+	AC              int
+	Damroll         int
+	Hitroll         int
+	Wimpy           int
+	Hunger, Thirst  int
+	HP, HPMax       int
+	MP, MPMax       int
+	SP, SPMax       int
+	XP, XPTNL       int64
+	HeroPts         int64
+	HeroTNL         int64
+	Gold, BankGold  int64
+	QPoints, QBank  int64
+	Wield, Hold     string
+	Shield, Quick   string
+	MountName       string
+	MountHP         int
+	MountHPMax      int
+	MountSP         int
+	MountSPMax      int
+	Opponent        string
+	OpponentNum     int
+	OpponentHP      int
+	OpponentHPMax   int
+	OpponentSP      int
+	OpponentSPMax   int
+	RoomVnum        string
+	RoomName        string
+	RoomTerrain     string
+	AreaName        string
+	RoomExits       map[string]string
+	Affects         map[string]string
+	GroupLevel      int
+	Group           []GroupMember
+	WornItems       []map[string]any
+	MudQueue        int
+}
+
+// Adapter implements mud.Adapter, mud.WorldConfigurer, mud.Initializable, and mud.PanelRenderer
+// for Legends of Kallisti — completely swappable via `mud = "kallisti"` in config.
+type Adapter struct {
+	mu       sync.RWMutex
+	state    State
+	wild     WildernessGrid
+	watcher  RoomWatcher
+	odometer *Odometer
+	api      mud.SessionAPI
+}
+
+func New() *Adapter {
+	return &Adapter{
+		state: State{
+			Position:  "Standing",
+			RoomExits: make(map[string]string),
+			Affects:   make(map[string]string),
+		},
+		odometer: NewOdometer(),
+	}
+}
+
+func (a *Adapter) Name() string { return "kallisti" }
+
+// ConfigureWorld attaches Kallisti's virtual Wilderness exits and Manhattan A* heuristic
+// onto the shared generic Atlas without polluting core.
+func (a *Adapter) ConfigureWorld(w *atlas.World) {
+	if w == nil {
+		return
+	}
+	w.SetDynamicExits(a.wild.VirtualExits)
+	w.SetHeuristic(func(fromVnum, toVnum string) float64 {
+		return a.wild.Distance(fromVnum, toVnum)
+	})
+}
+
+// InitSession registers Kallisti commands and triggers on the session.
+func (a *Adapter) InitSession(api mud.SessionAPI) {
+	a.mu.Lock()
+	a.api = api
+	a.mu.Unlock()
+
+	inGame := func() bool {
+		st := a.Snapshot()
+		return st.RoomVnum != "" && st.HPMax > 0
+	}
+
+	// Auto-login triggers (guarded by !inGame() so they never fire on in-game text;
+	// passwords are sent silently via SendSecret and never echoed or logged).
+	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_autologin_account",
+		Source:  "kallisti",
+		Pattern: `^Enter your account name\.`,
+		Callback: func(_ *automation.LineContext, _ []string) {
+			if inGame() {
+				return
+			}
+			sc := api.SessionConfig()
+			loginName := sc.AccountName
+			if loginName == "" {
+				loginName = sc.CharacterName
+			}
+			if loginName != "" {
+				api.SendRawCommand(loginName)
+			}
+		},
+	})
+	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_autologin_password",
+		Source:  "kallisti",
+		Pattern: `^Please enter your account password`,
+		Callback: func(_ *automation.LineContext, _ []string) {
+			if inGame() {
+				return
+			}
+			sc := api.SessionConfig()
+			if pw := resolvePassword(sc.PasswordCmd, sc.PasswordEnv); pw != "" {
+				api.SendSecret(pw)
+			}
+		},
+	})
+	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_autologin_character",
+		Source:  "kallisti",
+		Pattern: `^(?:Please enter the name of the character|Which character|Enter your choice)`,
+		Callback: func(_ *automation.LineContext, _ []string) {
+			if inGame() {
+				return
+			}
+			sc := api.SessionConfig()
+			if sc.CharacterName != "" {
+				api.SendRawCommand(sc.CharacterName)
+			}
+		},
+	})
+	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_autologin_press_return",
+		Source:  "kallisti",
+		Pattern: `^\*\*\* PRESS RETURN:`,
+		Callback: func(_ *automation.LineContext, _ []string) {
+			if inGame() {
+				return
+			}
+			sc := api.SessionConfig()
+			if sc.AccountName != "" || sc.CharacterName != "" {
+				api.SendSecret("")
+			}
+		},
+	})
+
+	// Kill tracking triggers for Odometer.
+	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_kill_xp",
+		Source:  "kallisti",
+		Pattern: `^You receive your reward for the kill, (\d+) experience points( plus (\d+) bonus experience for a rare kill)?\.`,
+		Callback: func(_ *automation.LineContext, m []string) {
+			rare := len(m) > 2 && strings.TrimSpace(m[2]) != ""
+			a.odometer.RecordKill(rare)
+		},
+	})
+	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_kill_reduced",
+		Source:  "kallisti",
+		Pattern: `^You receive a reduced reward for a frequent kill, only (\d+) experience points\.`,
+		Callback: func(_ *automation.LineContext, _ []string) {
+			a.odometer.RecordKill(false)
+		},
+	})
+
+	// #room — inspect or flag current/target room
+	api.RegisterCommand(&automation.Command{
+		Name:        "room",
+		Description: "Inspect room in Atlas: #room [vnum|search <text>]",
+		Source:      "kallisti",
+		Handler: func(args string) error {
+			w := api.World()
+			if w == nil {
+				return fmt.Errorf("atlas not initialized")
+			}
+			trimmed := strings.TrimSpace(args)
+			if strings.HasPrefix(trimmed, "search ") {
+				q := strings.TrimSpace(strings.TrimPrefix(trimmed, "search "))
+				matches := w.SearchRooms(q, 20)
+				if len(matches) == 0 {
+					api.OutputClient("# No matching rooms found.")
+					return nil
+				}
+				var b strings.Builder
+				fmt.Fprintf(&b, "Rooms matching %q (%d):\n", q, len(matches))
+				for _, r := range matches {
+					fmt.Fprintf(&b, "  [%s] %s (%s - %s)\n", r.Vnum, r.Name, r.AreaName, r.Terrain)
+				}
+				api.OutputClient(strings.TrimRight(b.String(), "\n"))
+				return nil
+			}
+			vnum := trimmed
+			if vnum == "" {
+				vnum = a.Vitals().RoomVnum
+			} else if resolved, ok := w.ResolveDestination(vnum); ok {
+				vnum = resolved
+			}
+			r, ok := w.GetRoom(vnum)
+			if !ok {
+				return fmt.Errorf("unknown room %q (atlas has %d rooms)", vnum, w.RoomCount())
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "Room [%s] %s\n", r.Vnum, r.Name)
+			fmt.Fprintf(&b, "  Area: %s | Terrain: %s\n", r.AreaName, r.Terrain)
+			if ox, oy, ok := a.wild.OrienteeringPoint(r.Vnum); ok {
+				fmt.Fprintf(&b, "  Wilderness: (%d, %d)\n", ox, oy)
+			}
+			var exitNames []string
+			for d := range r.Exits {
+				exitNames = append(exitNames, d)
+			}
+			sort.Strings(exitNames)
+			b.WriteString("  Exits:\n")
+			for _, d := range exitNames {
+				ex := r.Exits[d]
+				fmt.Fprintf(&b, "    %-8s -> %-6s door=%q cmds=%q locks=%v\n", d, ex.ToVnum, ex.Door, ex.Commands, ex.Locks)
+			}
+			api.OutputClient(strings.TrimRight(b.String(), "\n"))
+			return nil
+		},
+	})
+
+	// #travel / #goto — Dijkstra/A* pathfinder + optional auto-walk via TaskQueue
+	travelHandler := func(args string) error {
+		w := api.World()
+		if w == nil {
+			return fmt.Errorf("atlas not initialized")
+		}
+		fields := strings.Fields(args)
+		if len(fields) == 0 {
+			return fmt.Errorf("usage: #travel <vnum|location> [go]")
+		}
+		destVnum, ok := w.ResolveDestination(fields[0])
+		if !ok {
+			return fmt.Errorf("unknown destination %q", fields[0])
+		}
+		st := a.Snapshot()
+		if st.RoomVnum == "" {
+			return fmt.Errorf("current room vnum unknown (waiting for GMCP/MSDP)")
+		}
+		t0 := time.Now()
+		path, found := w.FindPath(st.RoomVnum, destVnum, atlas.PathOptions{
+			CharLevel: st.Level,
+		})
+		dur := time.Since(t0)
+		if !found {
+			return fmt.Errorf("no path from %s to %s", st.RoomVnum, destVnum)
+		}
+		api.OutputClient(fmt.Sprintf("# Path [%s -> %s %q]: %d steps, cost=%.1f (%d nodes in %s)\n  %s",
+			st.RoomVnum, destVnum, path.Destination.Name, len(path.Steps), path.TotalCost, path.NodesVisited, dur.Round(time.Microsecond), path.Simplified()))
+
+		if len(fields) >= 2 && strings.EqualFold(fields[1], "go") {
+			cmds := path.Commands()
+			for _, cmd := range cmds {
+				api.EnqueueTask(automation.Task{
+					Cmd:      cmd,
+					Queue:    "move",
+					Duration: 150 * time.Millisecond,
+					Tag:      "travel",
+				})
+			}
+			api.OutputClient(fmt.Sprintf("# Queued %d movement command(s) in [move] queue.", len(cmds)))
+		}
+		return nil
+	}
+	api.RegisterCommand(&automation.Command{
+		Name:        "travel",
+		Description: "Find or walk path: #travel <vnum|location> [go]",
+		Source:      "kallisti",
+		Handler:     travelHandler,
+	})
+	api.RegisterCommand(&automation.Command{
+		Name:        "goto",
+		Description: "Alias for #travel <vnum|location> go",
+		Source:      "kallisti",
+		Handler: func(args string) error {
+			if strings.TrimSpace(args) == "" {
+				return fmt.Errorf("usage: #goto <vnum|location>")
+			}
+			return travelHandler(strings.TrimSpace(args) + " go")
+		},
+	})
+
+	// #map — switch minimap rendering style or pixel-tile zoom
+	api.RegisterCommand(&automation.Command{
+		Name:        "map",
+		Description: "Set map style or zoom: #map <auto|tiles|5x3|3x3|1x1|wilderness> | #map zoom <16|24|32|40>",
+		Source:      "kallisti",
+		Handler: func(args string) error {
+			fields := strings.Fields(strings.ToLower(strings.TrimSpace(args)))
+			if len(fields) == 0 {
+				return fmt.Errorf("usage: #map <auto|tiles|5x3|3x3|1x1|wilderness> | #map zoom <16|24|32|40>")
+			}
+			if fields[0] == "zoom" && len(fields) >= 2 {
+				px, err := strconv.Atoi(fields[1])
+				if err != nil || px < 12 || px > 64 {
+					return fmt.Errorf("zoom must be tile pixels between 12 and 64 (e.g. 16, 24, 32)")
+				}
+				api.SetTileZoom(px)
+				api.OutputClient(fmt.Sprintf("# Map pixel-tile zoom set to %dpx.", px))
+				return nil
+			}
+			st := atlas.MapStyle(fields[0])
+			switch st {
+			case atlas.MapStyleAuto, atlas.MapStyleTiles, atlas.MapStyle5x3, atlas.MapStyle3x3, atlas.MapStyle1x1, atlas.MapStyleWilderness:
+				api.SetMapStyle(st)
+				api.OutputClient(fmt.Sprintf("# Map style set to %q (press F8 for full-screen big map).", st))
+				return nil
+			default:
+				return fmt.Errorf("usage: #map <auto|tiles|5x3|3x3|1x1|wilderness> | #map zoom <16|24|32|40>")
+			}
+		},
+	})
+
+	// #odometer — view or reset mission metrics
+	api.RegisterCommand(&automation.Command{
+		Name:        "odometer",
+		Description: "View or start mission odometer: #odometer [reset | start <name>]",
+		Source:      "kallisti",
+		Handler: func(args string) error {
+			st := a.Snapshot()
+			trimmed := strings.TrimSpace(args)
+			if strings.EqualFold(trimmed, "reset") {
+				a.odometer.Reset(st.AreaName, st.XP, st.Gold+st.BankGold)
+				api.OutputClient("# Odometer reset.")
+				return nil
+			}
+			if strings.HasPrefix(trimmed, "start ") {
+				name := strings.TrimSpace(strings.TrimPrefix(trimmed, "start "))
+				a.odometer.Start(name, st.XP, st.Gold+st.BankGold)
+				api.OutputClient(fmt.Sprintf("# Started odometer mission %q.", name))
+				return nil
+			}
+			recent := a.odometer.Recent(8)
+			if len(recent) == 0 {
+				api.OutputClient("# No odometer missions recorded yet.")
+				return nil
+			}
+			var b strings.Builder
+			b.WriteString("Odometers:\n")
+			for _, m := range recent {
+				fmt.Fprintf(&b, "  %-16s %8s | %5.1f k/h | %6s xp/h | %6s $/h\n",
+					trimLen(m.Mission, 16), m.Elapsed().Round(time.Second), m.KillsPerHour(),
+					HumanFormat(m.XPPerHour()), HumanFormat(m.GoldPerHour()))
+			}
+			api.OutputClient(strings.TrimRight(b.String(), "\n"))
+			return nil
+		},
+	})
+
+	// #scanroom — inspect last RoomWatcher parse
+	api.RegisterCommand(&automation.Command{
+		Name:        "scanroom",
+		Description: "Display last parsed room contents from RoomWatcher",
+		Source:      "kallisti",
+		Handler: func(_ string) error {
+			a.mu.RLock()
+			sr := a.watcher.LastRoom()
+			a.mu.RUnlock()
+			var b strings.Builder
+			fmt.Fprintf(&b, "Scanned Room [%s] %s (%s)\n", sr.Vnum, sr.Name, sr.AreaName)
+			fmt.Fprintf(&b, "  Mobs: %d | Players: %d | Items: %d | Corpses: %d\n",
+				len(sr.Mobs), len(sr.Players), len(sr.Items), len(sr.Corpses))
+			for _, m := range sr.Mobs {
+				fmt.Fprintf(&b, "  [mob x%d] %s\n", m.Quantity, m.Description)
+			}
+			for _, p := range sr.Players {
+				fmt.Fprintf(&b, "  [pc] %s\n", p.Name)
+			}
+			for _, c := range sr.Corpses {
+				fmt.Fprintf(&b, "  [corpse x%d] %s\n", c.Quantity, c.Description)
+			}
+			api.OutputClient(strings.TrimRight(b.String(), "\n"))
+			return nil
+		},
+	})
+}
+
+// --- Protocol handlers (both GMCP and MSDP supported cleanly) ---
+
+func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	m, isMap := decoded.(map[string]any)
+	switch pkg {
+	case "Char.Name":
+		if isMap {
+			if s, ok := strField(m, "name"); ok {
+				a.state.Name = s
+			}
+		}
+	case "Char.Base":
+		if isMap {
+			if s, ok := strField(m, "class"); ok {
+				a.state.Class = s
+			}
+			if s, ok := strField(m, "race"); ok {
+				a.state.Race = s
+			}
+			if n, ok := intField(m, "level"); ok {
+				a.state.Level = n
+			}
+			if n, ok := intField(m, "remort_laps_total"); ok {
+				a.state.Remorts = n
+			}
+		}
+	case "Char.Vitals":
+		if isMap {
+			if n, ok := intField(m, "hp"); ok {
+				a.state.HP = n
+			}
+			if n, ok := intField(m, "maxhp"); ok {
+				a.state.HPMax = n
+			}
+			if n, ok := intField(m, "mana"); ok {
+				a.state.MP = n
+			}
+			if n, ok := intField(m, "maxmana"); ok {
+				a.state.MPMax = n
+			}
+			if n, ok := intField(m, "stamina"); ok {
+				a.state.SP = n
+			}
+			if n, ok := intField(m, "maxstamina"); ok {
+				a.state.SPMax = n
+			}
+		}
+	case "Char.Stats":
+		if isMap {
+			if n, ok := intField(m, "str"); ok {
+				a.state.Str = n
+			}
+			if n, ok := intField(m, "int"); ok {
+				a.state.Int = n
+			}
+			if n, ok := intField(m, "wis"); ok {
+				a.state.Wis = n
+			}
+			if n, ok := intField(m, "dex"); ok {
+				a.state.Dex = n
+			}
+			if n, ok := intField(m, "con"); ok {
+				a.state.Con = n
+			}
+			if n, ok := intField(m, "luk"); ok {
+				a.state.Luk = n
+			}
+			if n, ok := intField(m, "ac"); ok {
+				a.state.AC = n
+			}
+			if n, ok := intField(m, "damroll"); ok {
+				a.state.Damroll = n
+			}
+			if n, ok := intField(m, "hitroll"); ok {
+				a.state.Hitroll = n
+			}
+		}
+	case "Char.Status":
+		if isMap {
+			if s, ok := strField(m, "position"); ok {
+				a.state.Position = s
+			}
+			if s, ok := strField(m, "stance"); ok {
+				a.state.Stance = s
+			}
+			if n, ok := intField(m, "alignment"); ok {
+				a.state.Alignment = n
+			}
+			if n, ok := intField(m, "wimpy"); ok {
+				a.state.Wimpy = n
+			}
+			if n, ok := intField(m, "hunger"); ok {
+				a.state.Hunger = n
+			}
+			if n, ok := intField(m, "thirst"); ok {
+				a.state.Thirst = n
+			}
+		}
+	case "Char.Worth":
+		if isMap {
+			if n, ok := int64Field(m, "gold"); ok {
+				a.state.Gold = n
+			}
+			if n, ok := int64Field(m, "bank_gold"); ok {
+				a.state.BankGold = n
+			}
+			if n, ok := int64Field(m, "qpoints"); ok {
+				a.state.QPoints = n
+			}
+			if n, ok := int64Field(m, "bank_qpoints"); ok {
+				a.state.QBank = n
+			}
+			a.odometer.Update(a.state.XP, a.state.Gold+a.state.BankGold)
+		}
+	case "Char.Experience":
+		if isMap {
+			if n, ok := int64Field(m, "experience"); ok {
+				a.state.XP = fixUnsigned32(n)
+			}
+			if n, ok := int64Field(m, "experience_tnl"); ok {
+				a.state.XPTNL = fixUnsigned32(n)
+			}
+			if n, ok := int64Field(m, "hero_points"); ok {
+				a.state.HeroPts = n
+			}
+			if n, ok := int64Field(m, "hero_points_tnl"); ok {
+				a.state.HeroTNL = n
+			}
+			a.odometer.Update(a.state.XP, a.state.Gold+a.state.BankGold)
+		}
+	case "Char.Combat":
+		if isMap {
+			if s, ok := strField(m, "opponent"); ok {
+				a.state.Opponent = s
+			}
+			if n, ok := intField(m, "number"); ok {
+				a.state.OpponentNum = n
+			}
+			if n, ok := intField(m, "health"); ok {
+				a.state.OpponentHP = n
+				a.state.OpponentHPMax = 100
+			}
+			if n, ok := intField(m, "stamina"); ok {
+				a.state.OpponentSP = n
+				a.state.OpponentSPMax = 100
+			}
+		}
+	case "Char.Affects":
+		if isMap {
+			if rawAffs, ok := m["affects"].([]any); ok {
+				affs := make(map[string]string, len(rawAffs))
+				for _, item := range rawAffs {
+					if am, ok := item.(map[string]any); ok {
+						name, _ := strField(am, "name")
+						dur, _ := strField(am, "duration")
+						if dur == "" {
+							dur, _ = strField(am, "hours")
+						}
+						if name != "" {
+							affs[name] = dur
+						}
+					}
+				}
+				a.state.Affects = affs
+			}
+		}
+	case "Char.Group":
+		if isMap {
+			if n, ok := intField(m, "level"); ok {
+				a.state.GroupLevel = n
+			}
+			if rawMems, ok := m["members"].([]any); ok {
+				a.state.Group = parseGroupMembers(rawMems)
+			}
+		}
+	case "Char.Mount":
+		if isMap {
+			switch mv := m["mounted"].(type) {
+			case bool:
+				if !mv {
+					a.state.MountName = ""
+				}
+			case string:
+				a.state.MountName = mv
+			case map[string]any:
+				if s, ok := strField(mv, "name"); ok {
+					a.state.MountName = s
+				}
+			}
+		}
+	case "Room.Info":
+		if isMap {
+			if s, ok := strField(m, "vnum"); ok {
+				a.state.RoomVnum = s
+			} else if s, ok := strField(m, "num"); ok {
+				a.state.RoomVnum = s
+			}
+			if s, ok := strField(m, "name"); ok {
+				a.state.RoomName = s
+			}
+			if s, ok := strField(m, "area"); ok {
+				if s != "" && s != a.state.AreaName {
+					a.odometer.Start(s, a.state.XP, a.state.Gold+a.state.BankGold)
+				}
+				a.state.AreaName = s
+			}
+			if s, ok := strField(m, "terrain"); ok {
+				a.state.RoomTerrain = s
+			}
+			if exMap, ok := m["exits"].(map[string]any); ok {
+				exits := make(map[string]string, len(exMap))
+				for d, v := range exMap {
+					exits[d] = fmt.Sprint(v)
+				}
+				a.state.RoomExits = exits
+			}
+			a.upsertRoomFromStateLocked()
+		}
+	}
+}
+
+func (a *Adapter) OnMSDP(variable string, value any) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	s := fmt.Sprint(value)
+	atoi := func() int { n, _ := strconv.Atoi(s); return n }
+	atoi64 := func() int64 { n, _ := strconv.ParseInt(s, 10, 64); return n }
+
+	switch strings.ToUpper(variable) {
+	case "CHARACTER_NAME":
+		a.state.Name = s
+	case "RACE":
+		a.state.Race = s
+	case "CLASS":
+		a.state.Class = s
+	case "LEVEL":
+		a.state.Level = atoi()
+	case "REMORT_LAPS_TOTAL":
+		a.state.Remorts = atoi()
+	case "REMORT_LAPS_IN_CLASS":
+		a.state.LapsInClass = atoi()
+	case "ALIGNMENT":
+		a.state.Alignment = atoi()
+	case "POSITION":
+		a.state.Position = s
+	case "COMBAT_STANCE":
+		a.state.Stance = s
+	case "STR":
+		a.state.Str = atoi()
+	case "INT":
+		a.state.Int = atoi()
+	case "WIS":
+		a.state.Wis = atoi()
+	case "DEX":
+		a.state.Dex = atoi()
+	case "CON":
+		a.state.Con = atoi()
+	case "LUK":
+		a.state.Luk = atoi()
+	case "AC":
+		a.state.AC = atoi()
+	case "DAMROLL":
+		a.state.Damroll = atoi()
+	case "HITROLL":
+		a.state.Hitroll = atoi()
+	case "WIMPY":
+		a.state.Wimpy = atoi()
+	case "HUNGER":
+		a.state.Hunger = atoi()
+	case "THIRST":
+		a.state.Thirst = atoi()
+	case "HEALTH":
+		a.state.HP = atoi()
+	case "HEALTH_MAX":
+		a.state.HPMax = atoi()
+	case "MANA":
+		a.state.MP = atoi()
+	case "MANA_MAX":
+		a.state.MPMax = atoi()
+	case "STAMINA":
+		a.state.SP = atoi()
+	case "STAMINA_MAX":
+		a.state.SPMax = atoi()
+	case "EXPERIENCE":
+		a.state.XP = fixUnsigned32(atoi64())
+		a.odometer.Update(a.state.XP, a.state.Gold+a.state.BankGold)
+	case "EXPERIENCE_TNL":
+		a.state.XPTNL = fixUnsigned32(atoi64())
+	case "HERO_POINTS":
+		a.state.HeroPts = atoi64()
+	case "HERO_POINTS_TNL":
+		a.state.HeroTNL = atoi64()
+	case "GOLD":
+		a.state.Gold = atoi64()
+		a.odometer.Update(a.state.XP, a.state.Gold+a.state.BankGold)
+	case "BANK_GOLD":
+		a.state.BankGold = atoi64()
+		a.odometer.Update(a.state.XP, a.state.Gold+a.state.BankGold)
+	case "QPOINTS":
+		a.state.QPoints = atoi64()
+	case "BANK_QPOINTS":
+		a.state.QBank = atoi64()
+	case "WIELD":
+		a.state.Wield = s
+	case "HOLD":
+		a.state.Hold = s
+	case "SHIELD":
+		a.state.Shield = s
+	case "QUICKDRAW":
+		a.state.Quick = s
+	case "MOUNT_NAME":
+		a.state.MountName = s
+	case "MOUNT_HEALTH":
+		a.state.MountHP = atoi()
+	case "MOUNT_HEALTH_MAX":
+		a.state.MountHPMax = atoi()
+	case "MOUNT_STAMINA":
+		a.state.MountSP = atoi()
+	case "MOUNT_STAMINA_MAX":
+		a.state.MountSPMax = atoi()
+	case "OPPONENT_NAME":
+		a.state.Opponent = s
+	case "OPPONENT_NUMBER":
+		a.state.OpponentNum = atoi()
+	case "OPPONENT_HEALTH":
+		a.state.OpponentHP = atoi()
+	case "OPPONENT_HEALTH_MAX":
+		a.state.OpponentHPMax = atoi()
+	case "OPPONENT_STAMINA":
+		a.state.OpponentSP = atoi()
+	case "OPPONENT_STAMINA_MAX":
+		a.state.OpponentSPMax = atoi()
+	case "QUEUE":
+		a.state.MudQueue = atoi()
+	case "ROOM_VNUM":
+		a.state.RoomVnum = s
+	case "ROOM_NAME":
+		a.state.RoomName = s
+	case "ROOM_TERRAIN":
+		a.state.RoomTerrain = s
+	case "AREA_NAME":
+		if s != "" && s != a.state.AreaName {
+			a.odometer.Start(s, a.state.XP, a.state.Gold+a.state.BankGold)
+		}
+		a.state.AreaName = s
+	case "ROOM_EXITS":
+		// MSDP sends ROOM_EXITS alphabetically BEFORE ROOM_VNUM, so NEVER upsert here!
+		// Rooms are saved atomically on GMCP Room.Info or finalized on OnPrompt.
+		if tbl, ok := value.(map[string]any); ok {
+			ex := make(map[string]string, len(tbl))
+			for k, v := range tbl {
+				ex[k] = fmt.Sprint(v)
+			}
+			a.state.RoomExits = ex
+		}
+	case "AFFECTS":
+		if tbl, ok := value.(map[string]any); ok {
+			affs := make(map[string]string, len(tbl))
+			for k, v := range tbl {
+				affs[k] = fmt.Sprint(v)
+			}
+			a.state.Affects = affs
+		}
+	case "GROUPLEVEL":
+		a.state.GroupLevel = atoi()
+	case "GROUP":
+		if arr, ok := value.([]any); ok {
+			a.state.Group = parseGroupMembers(arr)
+		}
+	}
+}
+
+func (a *Adapter) OnLine(raw, stripped string) {
+	a.mu.Lock()
+	area := a.state.AreaName
+	a.watcher.OnLine(raw, stripped, area)
+	a.mu.Unlock()
+}
+
+func (a *Adapter) OnPrompt(_, _ string) {
+	a.mu.Lock()
+	st := a.state
+	sr, ok := a.watcher.OnPrompt(st.RoomVnum, st.RoomName, st.AreaName, st.RoomTerrain)
+	api := a.api
+	a.mu.Unlock()
+
+	if !ok || api == nil || st.RoomVnum == "" || st.RoomVnum == "?" {
+		return
+	}
+	w := api.World()
+	if w == nil {
+		return
+	}
+
+	// Merge scanned room & exits into the shared Atlas asynchronously (never blocks UI!).
+	existing, exists := w.GetRoom(st.RoomVnum)
+	if !exists {
+		existing = atlas.Room{
+			MUD:   "kallisti",
+			Vnum:  st.RoomVnum,
+			Exits: make(map[string]atlas.Exit),
+		}
+	}
+	existing.AreaName = st.AreaName
+	if st.RoomName != "" {
+		existing.Name = st.RoomName
+	} else if sr.Name != "" {
+		existing.Name = sr.Name
+	}
+	if st.RoomTerrain != "" {
+		existing.Terrain = st.RoomTerrain
+	}
+	existing.Bank = sr.Flags["Bank"]
+	existing.SetRecall = sr.Flags["SetRecall"]
+	existing.WildMagic = sr.Flags["Wild Magic"]
+	existing.RegenHP = sr.Flags["RegenHp"]
+	existing.RegenMP = sr.Flags["RegenMp"]
+	existing.RegenSP = sr.Flags["RegenSp"]
+	existing.NoMagic = existing.NoMagic || sr.Flags["NoMagic"]
+	existing.NoRecall = existing.NoRecall || sr.Flags["Warded"]
+	existing.LastVisited = time.Now()
+
+	for dir, toVal := range st.RoomExits {
+		ex := existing.Exits[dir]
+		ex.FromVnum = st.RoomVnum
+		ex.Direction = dir
+		if ex.MaxLevel == 0 {
+			ex.MaxLevel = 110
+		}
+		if toVal == "L" {
+			ex.Locks = true
+			ex.Closes = true
+		} else if toVal == "C" {
+			ex.Closes = true
+		} else if toVal != "" && toVal != "?" {
+			ex.ToVnum = toVal
+		}
+		existing.Exits[dir] = ex
+	}
+
+	w.UpsertRoom(existing)
+}
+
+func (a *Adapter) upsertRoomFromStateLocked() {
+	if a.api == nil || a.state.RoomVnum == "" || a.state.RoomVnum == "?" {
+		return
+	}
+	w := a.api.World()
+	if w == nil {
+		return
+	}
+	existing, exists := w.GetRoom(a.state.RoomVnum)
+	if !exists {
+		existing = atlas.Room{
+			MUD:   "kallisti",
+			Vnum:  a.state.RoomVnum,
+			Exits: make(map[string]atlas.Exit),
+		}
+	}
+	if a.state.AreaName != "" {
+		existing.AreaName = a.state.AreaName
+	}
+	if a.state.RoomName != "" {
+		existing.Name = a.state.RoomName
+	}
+	if a.state.RoomTerrain != "" {
+		existing.Terrain = a.state.RoomTerrain
+	}
+	existing.LastVisited = time.Now()
+	if len(a.state.RoomExits) > 0 {
+		// Replace standard cardinal exits with fresh server exits so stale directions never linger,
+		// while preserving custom/portal exits (e.g. door/commands) on other directions.
+		for _, d := range []string{"north", "south", "east", "west", "up", "down"} {
+			if _, ok := a.state.RoomExits[d]; !ok {
+				if cur, exists := existing.Exits[d]; exists && cur.Commands == "" {
+					delete(existing.Exits, d)
+				}
+			}
+		}
+		for dir, toVal := range a.state.RoomExits {
+			ex := existing.Exits[dir]
+			ex.FromVnum = a.state.RoomVnum
+			ex.Direction = dir
+			if toVal == "L" {
+				ex.Locks = true
+				ex.Closes = true
+			} else if toVal == "C" {
+				ex.Closes = true
+			} else if toVal != "" && toVal != "?" {
+				ex.ToVnum = toVal
+			}
+			existing.Exits[dir] = ex
+		}
+	}
+	w.UpsertRoom(existing)
+}
+
+func (a *Adapter) Snapshot() State {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	cp := a.state
+	cp.Affects = make(map[string]string, len(a.state.Affects))
+	for k, v := range a.state.Affects {
+		cp.Affects[k] = v
+	}
+	cp.Group = append([]GroupMember(nil), a.state.Group...)
+	return cp
+}
+
+func (a *Adapter) Vitals() mud.GenericVitals {
+	st := a.Snapshot()
+	oppPct := 0
+	if st.Opponent != "" {
+		if st.OpponentHPMax > 0 {
+			oppPct = (st.OpponentHP * 100) / st.OpponentHPMax
+		} else {
+			oppPct = st.OpponentHP
+		}
+	}
+	return mud.GenericVitals{
+		Name:        st.Name,
+		Class:       st.Class,
+		Level:       st.Level,
+		HP:          st.HP,
+		HPMax:       st.HPMax,
+		MP:          st.MP,
+		MPMax:       st.MPMax,
+		SP:          st.SP,
+		SPMax:       st.SPMax,
+		XP:          st.XP,
+		XPTNL:       st.XPTNL,
+		Gold:        st.Gold,
+		RoomName:    st.RoomName,
+		RoomVnum:    st.RoomVnum,
+		AreaName:    st.AreaName,
+		InCombat:    st.Opponent != "" || st.OpponentNum > 0,
+		Opponent:    st.Opponent,
+		OpponentPct: oppPct,
+		Wilderness:  st.AreaName == "The Wilderness" || a.wild.IsWildernessVnum(st.RoomVnum),
+	}
+}
+
+// --- Custom Kallisti Sidebar Panels ---
+
+var (
+	titleStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#7dcfff"))
+	keyStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7"))
+	valStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#e0e6ff"))
+	mutedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#565f89"))
+	warnStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#f7768e"))
+)
+
+// RenderLeftPanel renders Kallisti Character, Stats, Worth, Affects, and Group.
+func (a *Adapter) RenderLeftPanel(width int) string {
+	st := a.Snapshot()
+	var b strings.Builder
+
+	b.WriteString(titleStyle.Render("Character") + "\n")
+	if st.Name != "" {
+		fmt.Fprintf(&b, "%s\n", valStyle.Render(trimLen(fmt.Sprintf("%s %s %s [%d]", st.Name, st.Race, st.Class, st.Level), width)))
+		fmt.Fprintf(&b, "%s%d %s%d %s%d %s%d %s%d %s%d\n",
+			keyStyle.Render("S:"), st.Str, keyStyle.Render("I:"), st.Int, keyStyle.Render("W:"), st.Wis,
+			keyStyle.Render("D:"), st.Dex, keyStyle.Render("C:"), st.Con, keyStyle.Render("L:"), st.Luk)
+		fmt.Fprintf(&b, "%s %s  %s %s\n",
+			keyStyle.Render("XP:"), HumanFormat(float64(st.XP)),
+			keyStyle.Render("TNL:"), HumanFormat(float64(st.XPTNL)))
+		fmt.Fprintf(&b, "%s %s  %s %s\n",
+			keyStyle.Render("Gold:"), HumanFormat(float64(st.Gold)),
+			keyStyle.Render("Bank:"), HumanFormat(float64(st.BankGold)))
+		fmt.Fprintf(&b, "%s %s  %s %s\n",
+			keyStyle.Render("QP:"), HumanFormat(float64(st.QPoints)),
+			keyStyle.Render("QBk:"), HumanFormat(float64(st.QBank)))
+	} else {
+		b.WriteString(mutedStyle.Render("(awaiting GMCP/MSDP)") + "\n")
+	}
+
+	b.WriteString("\n" + titleStyle.Render("Vitals") + "\n")
+	b.WriteString(pctGauge("HP", st.HP, st.HPMax, width-2, "#9ece6a") + "\n")
+	b.WriteString(pctGauge("MP", st.MP, st.MPMax, width-2, "#7aa2f7") + "\n")
+	b.WriteString(pctGauge("SP", st.SP, st.SPMax, width-2, "#e0af68") + "\n")
+
+	if len(st.Affects) > 0 {
+		b.WriteString("\n" + titleStyle.Render("Affects") + "\n")
+		keys := make([]string, 0, len(st.Affects))
+		for k := range st.Affects {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for i, k := range keys {
+			if i >= 8 {
+				fmt.Fprintf(&b, "%s\n", mutedStyle.Render(fmt.Sprintf("... +%d more", len(keys)-8)))
+				break
+			}
+			fmt.Fprintf(&b, "%-16s %s\n", trimLen(k, 16), valStyle.Render(st.Affects[k]))
+		}
+	}
+
+	if len(st.Group) > 0 {
+		b.WriteString("\n" + titleStyle.Render(fmt.Sprintf("Group (L%d)", st.GroupLevel)) + "\n")
+		for i, gm := range st.Group {
+			if i >= 6 {
+				break
+			}
+			fmt.Fprintf(&b, "%-9s %3d/%3d/%3d\n", trimLen(gm.Name, 9), gm.Health, gm.Mana, gm.Stamina)
+		}
+	}
+
+	return b.String()
+}
+
+// RenderRightPanel renders Kallisti Combat, Equipment, and Odometer metrics.
+func (a *Adapter) RenderRightPanel(width int) string {
+	st := a.Snapshot()
+	var b strings.Builder
+
+	b.WriteString(titleStyle.Render("Combat") + "\n")
+	fmt.Fprintf(&b, "%s  %s %d\n", valStyle.Render(trimLen(st.Position, 12)), keyStyle.Render("Align:"), st.Alignment)
+	fmt.Fprintf(&b, "%s%d %s%d %s%d\n",
+		keyStyle.Render("AC:"), st.AC, keyStyle.Render("Dam:"), st.Damroll, keyStyle.Render("Hit:"), st.Hitroll)
+	if st.Wield != "" {
+		fmt.Fprintf(&b, "%s %s\n", keyStyle.Render("Wld:"), trimLen(st.Wield, max(6, width-6)))
+	}
+	if st.Opponent != "" {
+		b.WriteString(warnStyle.Render("⚔ "+trimLen(st.Opponent, max(6, width-3))) + "\n")
+		b.WriteString(pctGauge("OH", st.OpponentHP, max(1, st.OpponentHPMax), width-2, "#f7768e") + "\n")
+	}
+
+	recent := a.odometer.Recent(3)
+	if len(recent) > 0 {
+		b.WriteString("\n" + titleStyle.Render("Odometers") + "\n")
+		for _, m := range recent {
+			fmt.Fprintf(&b, "%-9s %5s/h %4.0fk/h\n",
+				trimLen(m.Mission, 9), HumanFormat(m.XPPerHour()), m.KillsPerHour())
+		}
+	}
+
+	return b.String()
+}
+
+func pctGauge(label string, cur, maxVal, width int, hex string) string {
+	if maxVal <= 0 {
+		return fmt.Sprintf("%s: --", label)
+	}
+	pct := float64(cur) / float64(maxVal)
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 1 {
+		pct = 1
+	}
+	barW := max(5, width-11)
+	filled := int(pct * float64(barW))
+	bar := lipgloss.NewStyle().Foreground(lipgloss.Color(hex)).Render(strings.Repeat("█", filled)) +
+		lipgloss.NewStyle().Foreground(lipgloss.Color("#3b4261")).Render(strings.Repeat("░", barW-filled))
+	return fmt.Sprintf("%s %s %3d%%", label, bar, int(pct*100))
+}
+
+func parseGroupMembers(arr []any) []GroupMember {
+	out := make([]GroupMember, 0, len(arr))
+	for _, elem := range arr {
+		m, ok := elem.(map[string]any)
+		if !ok {
+			continue
+		}
+		gm := GroupMember{}
+		gm.Name, _ = strField(m, "name")
+		gm.Class, _ = strField(m, "class")
+		if gm.Class == "" {
+			gm.Class, _ = strField(m, "cls")
+		}
+		gm.Level, _ = intField(m, "level")
+		gm.Health, _ = intField(m, "health")
+		gm.Mana, _ = intField(m, "mana")
+		gm.Stamina, _ = intField(m, "stamina")
+		gm.Flags, _ = strField(m, "flags")
+		if v, ok := strField(m, "is_leader"); ok && (v == "1" || v == "true") {
+			gm.IsLeader = true
+		}
+		if v, ok := strField(m, "with_leader"); ok && (v == "1" || v == "true") {
+			gm.WithLeader = true
+		}
+		out = append(out, gm)
+	}
+	return out
+}
+
+func fixUnsigned32(v int64) int64 {
+	if v < 0 {
+		return v & 0xffffffff
+	}
+	return v
+}
+
+func strField(m map[string]any, key string) (string, bool) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return "", false
+	}
+	return fmt.Sprint(v), true
+}
+
+func intField(m map[string]any, key string) (int, bool) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch tv := v.(type) {
+	case float64:
+		return int(tv), true
+	case int:
+		return tv, true
+	case string:
+		n, err := strconv.Atoi(tv)
+		return n, err == nil
+	}
+	return 0, false
+}
+
+func int64Field(m map[string]any, key string) (int64, bool) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch tv := v.(type) {
+	case float64:
+		return int64(tv), true
+	case int64:
+		return tv, true
+	case int:
+		return int64(tv), true
+	case string:
+		n, err := strconv.ParseInt(tv, 10, 64)
+		return n, err == nil
+	}
+	return 0, false
+}
+
+func trimLen(s string, maxLen int) string {
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+	if maxLen <= 1 {
+		return s[:maxLen]
+	}
+	return s[:maxLen-1] + "…"
+}
+
+func resolvePassword(passwordCmd, passwordEnv string) string {
+	if strings.TrimSpace(passwordCmd) != "" {
+		out, err := exec.Command("sh", "-c", passwordCmd).Output()
+		if err == nil {
+			if pw := strings.TrimRight(string(out), "\r\n"); pw != "" {
+				return pw
+			}
+		}
+	}
+	envKey := passwordEnv
+	if envKey == "" {
+		envKey = "MUD_PASSWORD"
+	}
+	return os.Getenv(envKey)
+}

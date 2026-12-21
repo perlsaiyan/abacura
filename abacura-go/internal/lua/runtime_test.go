@@ -1,0 +1,107 @@
+package lua
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
+)
+
+type fakeHost struct {
+	triggers *automation.TriggerManager
+	aliases  *automation.AliasManager
+	commands *automation.CommandRegistry
+	tickers  *automation.TickerManager
+	sent     []string
+	outputs  []string
+	kv       map[string]string
+}
+
+func newFakeHost() *fakeHost {
+	return &fakeHost{
+		triggers: automation.NewTriggerManager(),
+		aliases:  automation.NewAliasManager(),
+		commands: automation.NewCommandRegistry(),
+		tickers:  automation.NewTickerManager(),
+		kv:       make(map[string]string),
+	}
+}
+
+func (f *fakeHost) SessionName() string                                    { return "test" }
+func (f *fakeHost) IsConnected() bool                                      { return true }
+func (f *fakeHost) SendRawCommand(cmd string)                              { f.sent = append(f.sent, cmd) }
+func (f *fakeHost) HandleInput(line string)                                { f.sent = append(f.sent, "in:"+line) }
+func (f *fakeHost) OutputClient(text string)                               { f.outputs = append(f.outputs, text) }
+func (f *fakeHost) AddTrigger(t *automation.Trigger) (string, error)       { return f.triggers.Add(t) }
+func (f *fakeHost) RemoveTriggersBySource(source string) int               { return f.triggers.RemoveBySource(source) }
+func (f *fakeHost) SetAlias(a *automation.Alias)                           { f.aliases.Set(a) }
+func (f *fakeHost) RemoveAliasesBySource(source string) int                { return f.aliases.RemoveBySource(source) }
+func (f *fakeHost) RegisterCommand(c *automation.Command)                  { f.commands.Register(c) }
+func (f *fakeHost) RemoveCommandsBySource(source string) int               { return f.commands.RemoveBySource(source) }
+func (f *fakeHost) AddTicker(t *automation.Ticker) string                  { return f.tickers.Add(t) }
+func (f *fakeHost) RemoveTickersBySource(source string) int                { return f.tickers.RemoveBySource(source) }
+func (f *fakeHost) SubscribeEvent(eventType, source string, fn func(any))  {}
+func (f *fakeHost) UnsubscribeEventsBySource(source string) int            { return 0 }
+func (f *fakeHost) EnqueueTask(t automation.Task) uint64                   { return 1 }
+func (f *fakeHost) FlushQueue(q string) int                                { return 0 }
+func (f *fakeHost) GMCPValue(pkg string) (any, bool)                       { return nil, false }
+func (f *fakeHost) MSDPValue(variable string) (any, bool)                  { return nil, false }
+func (f *fakeHost) ListSessions() []string                                 { return []string{"test"} }
+func (f *fakeHost) SendToSession(sessionName, line string) error           { return nil }
+func (f *fakeHost) GetKV(key string) (string, bool, error)                 { v, ok := f.kv[key]; return v, ok, nil }
+func (f *fakeHost) SetKV(key, val string) error                            { f.kv[key] = val; return nil }
+
+func TestLuaSandboxREPLAndHotReload(t *testing.T) {
+	h := newFakeHost()
+	rt := NewRuntime(h)
+	rt.callTimeout = 150 * time.Millisecond
+	defer rt.Close()
+
+	// Verify sandbox blocks os/io.
+	if _, err := rt.Eval(`os.execute("echo hi")`); err == nil {
+		t.Fatalf("expected sandbox to block os.execute")
+	}
+
+	// Verify infinite loop hits timeout cleanly instead of hanging.
+	if _, err := rt.Eval(`while true do end`); err == nil {
+		t.Fatalf("expected timeout error on infinite loop")
+	}
+
+	// Verify REPL expression evaluation.
+	res, err := rt.Eval(`2 + 40`)
+	if err != nil || res != "42" {
+		t.Fatalf("Eval(2+40) = (%q, %v), want (42, nil)", res, err)
+	}
+
+	// Verify file load + hot-reload cleans up previous triggers cleanly without duplicates.
+	scriptPath := filepath.Join(t.TempDir(), "auto.lua")
+	script1 := `on_action("^hello (.+)", function(m) send("wave " .. m[1]) end)`
+	if err := os.WriteFile(scriptPath, []byte(script1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.LoadFile(scriptPath); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.triggers.List()) != 1 {
+		t.Fatalf("expected 1 trigger after initial load, got %d", len(h.triggers.List()))
+	}
+
+	script2 := `on_action("^hello (.+)", function(m) send("bow " .. m[1]) end)`
+	if err := os.WriteFile(scriptPath, []byte(script2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.LoadFile(scriptPath); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.triggers.List()) != 1 {
+		t.Fatalf("expected 1 trigger after hot-reload (old cleaned up), got %d", len(h.triggers.List()))
+	}
+
+	h.triggers.Process(&automation.LineContext{Raw: "hello alice", Stripped: "hello alice"})
+	if len(h.sent) != 1 || !strings.Contains(h.sent[0], "bow alice") {
+		t.Fatalf("expected updated trigger to send 'bow alice', got %v", h.sent)
+	}
+}

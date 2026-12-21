@@ -1,0 +1,115 @@
+package atlas
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func buildGridWorld(size int) *World {
+	w := NewWorld("test", nil)
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			id := fmt.Sprintf("%d", y*size+x+1)
+			exits := make(map[string]Exit)
+			if x > 0 {
+				exits["west"] = Exit{FromVnum: id, Direction: "west", ToVnum: fmt.Sprintf("%d", y*size+(x-1)+1), MaxLevel: 110}
+			}
+			if x+1 < size {
+				exits["east"] = Exit{FromVnum: id, Direction: "east", ToVnum: fmt.Sprintf("%d", y*size+(x+1)+1), MaxLevel: 110}
+			}
+			if y > 0 {
+				exits["north"] = Exit{FromVnum: id, Direction: "north", ToVnum: fmt.Sprintf("%d", (y-1)*size+x+1), MaxLevel: 110}
+			}
+			if y+1 < size {
+				exits["south"] = Exit{FromVnum: id, Direction: "south", ToVnum: fmt.Sprintf("%d", (y+1)*size+x+1), MaxLevel: 110}
+			}
+			w.UpsertRoom(Room{
+				MUD:      "test",
+				Vnum:     id,
+				Name:     "Room " + id,
+				AreaName: "Grid",
+				Terrain:  "City",
+				Exits:    exits,
+			})
+		}
+	}
+	return w
+}
+
+func TestPathfindingAvoidsDeathtrapsAndLocks(t *testing.T) {
+	w := buildGridWorld(5)
+	// Make room 2 (direct east from 1) a deathtrap so path must detour south.
+	r2, _ := w.GetRoom("2")
+	r2.Deathtrap = true
+	w.UpsertRoom(r2)
+
+	path, ok := w.FindPath("1", "3", PathOptions{})
+	if !ok {
+		t.Fatalf("expected detour path from 1 to 3")
+	}
+	for _, s := range path.Steps {
+		if s.Exit.ToVnum == "2" {
+			t.Fatalf("path routed through deathtrap room 2: %s", path.Simplified())
+		}
+	}
+	if len(path.Steps) != 4 {
+		t.Fatalf("expected 4-step detour (s;2e;n), got %d (%s)", len(path.Steps), path.Simplified())
+	}
+}
+
+func TestMinimapRenderingModes(t *testing.T) {
+	w := buildGridWorld(15)
+	for _, style := range []MapStyle{MapStyle3x3, MapStyle5x3, MapStyle1x1, MapStyleWilderness} {
+		out := w.RenderMap("113", 30, 15, style, style == MapStyleWilderness)
+		if strings.TrimSpace(out) == "" {
+			t.Fatalf("expected non-empty map for style %q", style)
+		}
+	}
+}
+
+func BenchmarkBFSMinimap(b *testing.B) {
+	w := buildGridWorld(60)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = w.BuildBFSGrid("1830", 30, 15)
+	}
+}
+
+func BenchmarkPathfindGrid(b *testing.B) {
+	w := buildGridWorld(50) // 2,500 rooms
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		p, ok := w.FindPath("1", "2500", PathOptions{})
+		if !ok || len(p.Steps) == 0 {
+			b.Fatal("path not found")
+		}
+	}
+}
+
+func TestRenderTileImage(t *testing.T) {
+	w := buildGridWorld(10)
+	r, _ := w.GetRoom("55")
+	r.Bank = true
+	r.Terrain = "Forest Path"
+	ex := r.Exits["north"]
+	ex.Locks = true
+	r.Exits["north"] = ex
+	w.UpsertRoom(r)
+
+	img := w.RenderTileImage("55", 26, 12, 24)
+	if img == nil || img.Bounds().Dx() < 72 || img.Bounds().Dy() < 72 {
+		t.Fatalf("unexpected tile image bounds: %v", img)
+	}
+}
+
+func BenchmarkRenderTileImage(b *testing.B) {
+	w := buildGridWorld(30)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		img := w.RenderTileImage("465", 28, 15, 24)
+		if img == nil {
+			b.Fatal("nil tile image")
+		}
+	}
+}

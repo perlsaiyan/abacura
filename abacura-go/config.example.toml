@@ -1,0 +1,50 @@
+# Abacura Go Configuration (~/.config/abacura/config.toml)
+
+[global]
+command_char = "#"
+# data_dir = "~/.local/share/abacura"
+# log_dir = "~/.local/share/abacura/logs"
+script_dirs = ["~/.config/abacura/scripts"]
+ring_size = 100000
+scrollback_lines = 10000
+graphics_protocol = "auto" # auto | kitty | sixel | halfblock | none
+
+[mcp]
+enabled = false
+bind_addr = "127.0.0.1:7331"
+auth_token = ""
+
+[ai]
+enabled = false
+
+[ai.routing]
+chat_model = "claude-sonnet"
+agent_model = "claude-sonnet"
+digest_model = "local-fast"
+author_model = "claude-sonnet"
+
+[ai.providers.claude-sonnet]
+kind = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+model = "claude-sonnet-4-20250514"
+
+[ai.providers.local-fast]
+kind = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+model = "llama3.2"
+
+[sessions.kallisti]
+host = "kallistimud.com"
+port = 4000
+tls = false
+mud = "kallisti"
+account_name = "myaccount"
+password_env = "MUD_PASSWORD" # env var holding account password (never echoed or logged)
+character_name = "mychar"
+use_ga = true
+auto_connect = true           # launched with --start-all
+auto_reconnect = true
+autonomy = "read-only"        # read-only | confirm | autonomous
+rate_limit_per_sec = 5.0
+blocked_commands = ["delete", "quit"]
+gmcp_packages = ["Char 1", "Char.Items 1", "Char.Skills 1", "Comm.Channel 1", "Room 1"]

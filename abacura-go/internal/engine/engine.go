@@ -1,0 +1,1556 @@
+package engine
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/perlsaiyan/abacura/abacura-go/internal/ai"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/lua"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
+	_ "github.com/perlsaiyan/abacura/abacura-go/internal/mud/generic"
+	_ "github.com/perlsaiyan/abacura/abacura-go/internal/mud/kallisti"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/protocol"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/sound"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/storage"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/telnet"
+)
+
+// UIEventKind identifies updates pushed from the engine to the Bubble Tea TUI.
+type UIEventKind int
+
+const (
+	UIEventLine UIEventKind = iota
+	UIEventComms
+	UIEventStateChange
+	UIEventSessionCreated
+	UIEventSessionSwitch
+	UIEventPasswordMode
+	UIEventQueueUpdate
+	UIEventMapStyle
+	UIEventTileZoom
+	UIEventAIDrawer
+	UIEventAIPending
+	UIEventImage
+	UIEventQuit
+)
+
+// UIEvent is a lightweight message sent from engine goroutines to the TUI.
+type UIEvent struct {
+	Kind          UIEventKind
+	Session       string
+	Raw           string
+	Stripped      string
+	IsPrompt      bool
+	IsClient      bool
+	PasswordOn    bool
+	Connected     bool
+	Vitals        mud.GenericVitals
+	Queue         automation.TaskSnapshot
+	MapStyle      atlas.MapStyle
+	TileZoom      int
+	DrawerEntries []ai.CopilotEntry
+	PendingAI     []ai.PendingAction
+	ImagePath     string
+}
+
+type eventSub struct {
+	source string
+	fn     func(any)
+}
+
+// OutputLine is a cached scrollback line in RAM for instant viewport rendering.
+type OutputLine struct {
+	Timestamp time.Time
+	Raw       string
+	Stripped  string
+	IsClient  bool
+}
+
+// Session encapsulates one independent MUD connection, automation stack, Lua VM, and logs.
+type Session struct {
+	Name    string
+	Manager *Manager
+	Config  config.SessionConfig
+
+	Adapter  mud.Adapter
+	Triggers *automation.TriggerManager
+	Aliases  *automation.AliasManager
+	Commands *automation.CommandRegistry
+	Tickers  *automation.TickerManager
+	Queue    *automation.TaskQueue
+	GMCP     *protocol.GMCPHandler
+	MSDP     *protocol.MSDPHandler
+	Lua      *lua.Runtime
+
+	mu           sync.RWMutex
+	connected    bool
+	connecting   bool
+	passwordMode bool
+	mapStyle     atlas.MapStyle
+	world        *atlas.World
+	client       *telnet.Client
+	connCancel   context.CancelFunc
+	fileLogger   *storage.RotatingFileLogger
+
+	scrollMu   sync.RWMutex
+	scrollback []OutputLine
+	maxLines   int
+	commsLines []OutputLine
+	maxComms   int
+	unread     int
+
+	evMu   sync.RWMutex
+	evSubs map[string][]eventSub
+
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// Manager orchestrates all active sessions, shared SQLite store, and TUI event channel.
+type Manager struct {
+	Config *config.Config
+	Store  *storage.Store
+	AI     *ai.Service
+	Sound  *sound.Player
+
+	mu          sync.RWMutex
+	sessions    map[string]*Session
+	worlds      map[string]*atlas.World // ONE shared World per MUD across all sessions!
+	order       []string
+	activeName  string
+	uiSink      func(UIEvent)
+	termWidth   uint16
+	termHeight  uint16
+	baseCtx     context.Context
+	baseCancel  context.CancelFunc
+}
+
+// NewManager creates the core multi-session engine.
+func NewManager(cfg *config.Config, store *storage.Store, uiSink func(UIEvent)) *Manager {
+	ctx, cancel := context.WithCancel(context.Background())
+	m := &Manager{
+		Config:     cfg,
+		Store:      store,
+		Sound:      sound.NewPlayer(cfg.Global.SoundDir, cfg.Global.SoundPlayer),
+		sessions:   make(map[string]*Session),
+		worlds:     make(map[string]*atlas.World),
+		uiSink:     uiSink,
+		termWidth:  120,
+		termHeight: 40,
+		baseCtx:    ctx,
+		baseCancel: cancel,
+	}
+
+	router := ai.NewRouter(cfg.AI)
+	guardrails := ai.NewGuardrails(m.storeDB(), func(pending []ai.PendingAction) {
+		m.emitUI(UIEvent{Kind: UIEventAIPending, PendingAI: pending})
+	})
+	m.AI = ai.NewService(router, guardrails, &managerAIBridge{mgr: m}, func(session string, entries []ai.CopilotEntry) {
+		m.emitUI(UIEvent{Kind: UIEventAIDrawer, Session: session, DrawerEntries: entries})
+	})
+
+	// Create the default disconnected "null" lobby session.
+	m.CreateSession("null", config.SessionConfig{
+		MUD:         "generic",
+		CommandChar: cfg.Global.CommandChar,
+		RingSize:    cfg.Global.RingSize,
+		Autonomy:    config.AutonomyReadOnly,
+	})
+	return m
+}
+
+// SetUISink sets or replaces the callback receiving UI events (e.g., tea.Program.Send).
+func (m *Manager) SetUISink(fn func(UIEvent)) {
+	m.mu.Lock()
+	m.uiSink = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) emitUI(ev UIEvent) {
+	m.mu.RLock()
+	sink := m.uiSink
+	m.mu.RUnlock()
+	if sink != nil {
+		sink(ev)
+	}
+}
+
+// Resize propagates terminal dimensions to all connected sessions via NAWS.
+func (m *Manager) Resize(width, height uint16) {
+	m.mu.Lock()
+	m.termWidth = width
+	m.termHeight = height
+	list := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		list = append(list, s)
+	}
+	m.mu.Unlock()
+
+	for _, s := range list {
+		s.mu.RLock()
+		c := s.client
+		s.mu.RUnlock()
+		if c != nil {
+			_ = c.SendNAWS(width, height)
+		}
+	}
+}
+
+// WorldFor returns (or lazily initializes & loads) the shared in-memory Atlas for mudName.
+func (m *Manager) WorldFor(mudName string) *atlas.World {
+	if mudName == "" {
+		mudName = "generic"
+	}
+	m.mu.Lock()
+	if w, ok := m.worlds[mudName]; ok {
+		m.mu.Unlock()
+		return w
+	}
+	var db = m.storeDB()
+	w := atlas.NewWorld(mudName, db)
+	m.worlds[mudName] = w
+	m.mu.Unlock()
+
+	if db != nil {
+		// Load existing mapped rooms asynchronously so startup stays instant.
+		go func() {
+			_, _ = w.LoadFromDB()
+		}()
+	}
+	return w
+}
+
+func (m *Manager) storeDB() *sql.DB {
+	if m.Store == nil {
+		return nil
+	}
+	return m.Store.DB()
+}
+
+// CreateSession initializes a new session (with Lua VM, automation, and loggers) without blocking.
+func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
+	m.mu.Lock()
+	if existing, ok := m.sessions[name]; ok {
+		m.mu.Unlock()
+		return existing
+	}
+
+	if sc.CommandChar == "" {
+		sc.CommandChar = m.Config.Global.CommandChar
+	}
+	if sc.MUD == "" {
+		sc.MUD = "generic"
+	}
+
+	sctx, scancel := context.WithCancel(m.baseCtx)
+	maxLines := m.Config.Global.ScrollbackLines
+	if maxLines <= 0 {
+		maxLines = 10000
+	}
+
+	s := &Session{
+		Name:       name,
+		Manager:    m,
+		Config:     sc,
+		Adapter:    mud.Create(sc.MUD),
+		Triggers:   automation.NewTriggerManager(),
+		Aliases:    automation.NewAliasManager(),
+		Commands:   automation.NewCommandRegistry(),
+		Tickers:    automation.NewTickerManager(),
+		mapStyle:   atlas.MapStyleAuto,
+		maxLines:   maxLines,
+		maxComms:   1000,
+		evSubs:     make(map[string][]eventSub),
+		ctx:        sctx,
+		cancel:     scancel,
+	}
+
+	// Bind shared World for this MUD (unlock briefly to avoid recursive lock).
+	m.mu.Unlock()
+	w := m.WorldFor(sc.MUD)
+	s.world = w
+	if wc, ok := s.Adapter.(mud.WorldConfigurer); ok {
+		wc.ConfigureWorld(w)
+	}
+	m.mu.Lock()
+
+	s.Queue = automation.NewTaskQueue(
+		func(cmd, _ string) {
+			s.HandleInput(cmd)
+		},
+		func(snap automation.TaskSnapshot) {
+			m.emitUI(UIEvent{
+				Kind:    UIEventQueueUpdate,
+				Session: s.Name,
+				Queue:   snap,
+			})
+		},
+	)
+
+	s.GMCP = protocol.NewGMCPHandler("Abacura", "2.0.0", sc.GMCPPackages,
+		func(msg protocol.GMCPMessage) {
+			if strings.HasPrefix(msg.Package, "Char.") || strings.HasPrefix(msg.Package, "Room.") {
+				s.clearPasswordMode()
+			}
+			if s.Adapter != nil {
+				s.Adapter.OnGMCP(msg.Package, msg.Raw, msg.Value)
+			}
+			s.dispatchEvent("gmcp", map[string]any{"package": msg.Package, "value": msg.Value})
+			s.dispatchEvent("gmcp."+msg.Package, msg.Value)
+			if strings.EqualFold(msg.Package, "Comm.Channel.Text") {
+				if cm, ok := msg.Value.(map[string]any); ok {
+					if txt, ok := cm["text"].(string); ok {
+						s.AppendComms(txt, telnet.StripANSI(txt))
+					}
+				}
+			}
+			if m.Store != nil {
+				raw := fmt.Sprintf("!GMCP_%s=%s", msg.Package, string(msg.Raw))
+				m.Store.LogAsync(storage.LogEntry{
+					Session:  s.Name,
+					Context:  s.CurrentRoomContext(),
+					Raw:      raw,
+					Stripped: raw,
+				})
+			}
+			m.emitUI(UIEvent{
+				Kind:      UIEventStateChange,
+				Session:   s.Name,
+				Connected: s.IsConnected(),
+				Vitals:    s.Vitals(),
+			})
+		},
+		func(location string, items []map[string]any) {
+			s.dispatchEvent("gmcp.items", map[string]any{"location": location, "items": items})
+			s.dispatchEvent("gmcp.items."+location, items)
+		},
+	)
+
+	s.MSDP = protocol.NewMSDPHandler(true, func(msg protocol.MSDPMessage) {
+		if msg.Variable == "ROOM_VNUM" || msg.Variable == "CHARACTER_NAME" {
+			s.clearPasswordMode()
+		}
+		if s.Adapter != nil {
+			s.Adapter.OnMSDP(msg.Variable, msg.Value)
+		}
+		s.dispatchEvent("msdp", map[string]any{"variable": msg.Variable, "value": msg.Value, "old": msg.OldValue})
+		s.dispatchEvent("msdp."+msg.Variable, msg.Value)
+
+		// Skip 1Hz clock heartbeat variables from FTS5 log spam & UI churn.
+		switch strings.ToUpper(msg.Variable) {
+		case "SERVER_TIME", "UPTIME", "WORLD_TIME":
+			return
+		}
+		if m.Store != nil {
+			raw := fmt.Sprintf("!MSDP_%s=%v", msg.Variable, msg.Value)
+			m.Store.LogAsync(storage.LogEntry{
+				Session:  s.Name,
+				Context:  s.CurrentRoomContext(),
+				Raw:      raw,
+				Stripped: raw,
+			})
+		}
+		m.emitUI(UIEvent{
+			Kind:      UIEventStateChange,
+			Session:   s.Name,
+			Connected: s.IsConnected(),
+			Vitals:    s.Vitals(),
+		})
+	})
+
+	if name != "null" && sc.LogDir != "" {
+		if fl, err := storage.NewRotatingFileLogger(sc.LogDir, name); err == nil {
+			s.fileLogger = fl
+		}
+	}
+
+	s.Lua = lua.NewRuntime(s)
+	s.registerBuiltinCommands()
+	s.registerAICommands()
+	if initer, ok := s.Adapter.(mud.Initializable); ok {
+		initer.InitSession(s)
+	}
+	if m.AI != nil {
+		m.AI.Guardrails.ConfigureSession(name, sc.Autonomy, sc.RateLimitPerSec, sc.BlockedCommands)
+	}
+
+	// Load configured global script dirs and session-specific Lua scripts.
+	for _, dir := range m.Config.Global.ScriptDirs {
+		for _, err := range s.Lua.LoadDir(dir) {
+			s.OutputClient(fmt.Sprintf("[lua load error] %v", err))
+		}
+	}
+	for _, sp := range sc.Scripts {
+		if err := s.Lua.LoadFile(config.ExpandPath(sp)); err != nil {
+			s.OutputClient(fmt.Sprintf("[lua load error] %v", err))
+		}
+	}
+	_ = s.Lua.WatchDirs(m.Config.Global.ScriptDirs, func(path string, err error) {
+		if err != nil {
+			s.OutputClient(fmt.Sprintf("[lua hot-reload error] %s: %v", path, err))
+		} else {
+			s.OutputClient(fmt.Sprintf("[lua] hot-reloaded %s", path))
+		}
+	})
+
+	// Launch event-driven background runners (zero polling when idle).
+	go s.Queue.Run(sctx)
+	go s.Tickers.Run(sctx)
+
+	m.sessions[name] = s
+	m.order = append(m.order, name)
+	if m.activeName == "" {
+		m.activeName = name
+	}
+	m.mu.Unlock()
+
+	m.emitUI(UIEvent{
+		Kind:    UIEventSessionCreated,
+		Session: name,
+	})
+	return s
+}
+
+// Connect creates (if needed) and connects a named session, switching focus to it.
+func (m *Manager) Connect(name, host string, port int, useTLS bool) (*Session, error) {
+	return m.ConnectWithMUD(name, host, port, useTLS, "")
+}
+
+// ConnectWithMUD connects a session with an optional explicit MUD adapter override (e.g., "kallisti").
+func (m *Manager) ConnectWithMUD(name, host string, port int, useTLS bool, mudOverride string) (*Session, error) {
+	sc, defined := m.Config.Session(name)
+	if host != "" {
+		sc.Host = host
+	}
+	if port > 0 {
+		sc.Port = port
+	}
+	if useTLS {
+		sc.TLS = true
+	}
+	if mudOverride != "" {
+		sc.MUD = mudOverride
+	} else if !defined && strings.Contains(strings.ToLower(sc.Host), "kallistimud.com") {
+		sc.MUD = "kallisti"
+	}
+	if sc.Host == "" || sc.Port <= 0 {
+		if !defined {
+			return nil, fmt.Errorf("unknown session %q and no host/port specified", name)
+		}
+		return nil, fmt.Errorf("session %q is missing host or port in config", name)
+	}
+
+	s := m.CreateSession(name, sc)
+	s.Config = sc
+	m.SetActive(name)
+	s.StartConnect()
+	return s, nil
+}
+
+// SetActive switches the active focused session and resets its unread badge.
+func (m *Manager) SetActive(name string) bool {
+	m.mu.Lock()
+	s, ok := m.sessions[name]
+	if !ok {
+		m.mu.Unlock()
+		return false
+	}
+	m.activeName = name
+	m.mu.Unlock()
+
+	s.ClearUnread()
+	m.emitUI(UIEvent{Kind: UIEventSessionSwitch, Session: name})
+	return true
+}
+
+// Active returns the currently focused session.
+func (m *Manager) Active() *Session {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.sessions[m.activeName]
+}
+
+// Session returns a session by name.
+func (m *Manager) Session(name string) (*Session, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, ok := m.sessions[name]
+	return s, ok
+}
+
+// SessionNames returns session names in creation order.
+func (m *Manager) SessionNames() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]string, len(m.order))
+	copy(out, m.order)
+	return out
+}
+
+// SaveLayout stores serialized UI layout state (sidebar widths, map height, zoom) in SQLite kv_state.
+func (m *Manager) SaveLayout(layoutJSON string) {
+	if m.Store == nil {
+		return
+	}
+	_ = m.Store.SetKV("ui", "layout", layoutJSON)
+}
+
+// LoadLayout retrieves persisted UI layout JSON from SQLite kv_state (or "" if none saved).
+func (m *Manager) LoadLayout() string {
+	if m.Store == nil {
+		return ""
+	}
+	val, ok, err := m.Store.GetKV("ui", "layout")
+	if err != nil || !ok {
+		return ""
+	}
+	return val
+}
+
+// Shutdown disconnects all sessions, flushes logs, and closes SQLite cleanly.
+func (m *Manager) Shutdown() {
+	m.mu.RLock()
+	list := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		list = append(list, s)
+	}
+	m.mu.RUnlock()
+
+	for _, s := range list {
+		s.Close()
+	}
+	m.mu.RLock()
+	worlds := make([]*atlas.World, 0, len(m.worlds))
+	for _, w := range m.worlds {
+		worlds = append(worlds, w)
+	}
+	m.mu.RUnlock()
+	for _, w := range worlds {
+		w.Close()
+	}
+	m.baseCancel()
+	if m.Store != nil {
+		_ = m.Store.Close()
+	}
+}
+
+// --- Session lifecycle & networking ---
+
+// StartConnect dials the MUD in a background goroutine with optional auto-reconnect backoff.
+func (s *Session) StartConnect() {
+	s.mu.Lock()
+	if s.connecting || s.connected {
+		s.mu.Unlock()
+		return
+	}
+	s.connecting = true
+	connCtx, connCancel := context.WithCancel(s.ctx)
+	s.connCancel = connCancel
+	s.mu.Unlock()
+
+	go func() {
+		backoff := 2 * time.Second
+		for {
+			s.OutputClient(fmt.Sprintf("# Connecting to %s:%d (tls=%v)...", s.Config.Host, s.Config.Port, s.Config.TLS))
+
+			s.Manager.mu.RLock()
+			w, h := s.Manager.termWidth, s.Manager.termHeight
+			s.Manager.mu.RUnlock()
+
+			events := make(chan telnet.Event, 512)
+			client := telnet.NewClient(telnet.DialConfig{
+				Host:        s.Config.Host,
+				Port:        s.Config.Port,
+				TLS:         s.Config.TLS,
+				TLSInsecure: s.Config.TLSInsecure,
+				UseGA:       s.Config.UseGA,
+				TermWidth:   w,
+				TermHeight:  h,
+			}, events)
+			client.RegisterHandler(s.GMCP)
+			client.RegisterHandler(s.MSDP)
+
+			s.mu.Lock()
+			s.client = client
+			s.mu.Unlock()
+
+			// Process parsed telnet events concurrently with dialing/reading.
+			evDone := make(chan struct{})
+			go func() {
+				defer close(evDone)
+				for ev := range events {
+					s.handleTelnetEvent(ev)
+				}
+			}()
+
+			err := client.Connect(connCtx)
+			close(events)
+			<-evDone
+
+			s.mu.Lock()
+			s.connected = false
+			s.client = nil
+			s.mu.Unlock()
+
+			s.Manager.emitUI(UIEvent{
+				Kind:      UIEventStateChange,
+				Session:   s.Name,
+				Connected: false,
+				Vitals:    s.Vitals(),
+			})
+
+			if connCtx.Err() != nil || !s.Config.AutoReconnect {
+				if err != nil && connCtx.Err() == nil {
+					s.OutputClient(fmt.Sprintf("# Connection closed: %v", err))
+				}
+				s.mu.Lock()
+				s.connecting = false
+				s.mu.Unlock()
+				return
+			}
+
+			s.OutputClient(fmt.Sprintf("# Disconnected (%v). Reconnecting in %s...", err, backoff))
+			select {
+			case <-connCtx.Done():
+				s.mu.Lock()
+				s.connecting = false
+				s.mu.Unlock()
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 30*time.Second {
+				backoff *= 2
+			}
+		}
+	}()
+}
+
+// Disconnect terminates the current network connection and disables auto-reconnect loop.
+func (s *Session) Disconnect() {
+	s.mu.Lock()
+	cancel := s.connCancel
+	client := s.client
+	s.connCancel = nil
+	s.connecting = false
+	s.connected = false
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if client != nil {
+		_ = client.Close()
+	}
+}
+
+// Close shuts down the session cleanly.
+func (s *Session) Close() {
+	s.Disconnect()
+	s.cancel()
+	if s.Lua != nil {
+		s.Lua.Close()
+	}
+	if s.fileLogger != nil {
+		_ = s.fileLogger.Close()
+	}
+}
+
+func (s *Session) handleTelnetEvent(ev telnet.Event) {
+	switch ev.Kind {
+	case telnet.EventConnected:
+		s.mu.Lock()
+		s.connected = true
+		s.mu.Unlock()
+		s.OutputClient(fmt.Sprintf("# Connected to %s:%d", s.Config.Host, s.Config.Port))
+		s.dispatchEvent("connected", map[string]any{"host": s.Config.Host, "port": s.Config.Port})
+		s.Manager.emitUI(UIEvent{
+			Kind:      UIEventStateChange,
+			Session:   s.Name,
+			Connected: true,
+			Vitals:    s.Vitals(),
+		})
+
+	case telnet.EventDisconnected:
+		s.dispatchEvent("disconnected", map[string]any{"error": fmt.Sprint(ev.Err)})
+
+	case telnet.EventPasswordMode:
+		s.mu.Lock()
+		s.passwordMode = ev.PasswordOn
+		s.mu.Unlock()
+		s.Manager.emitUI(UIEvent{
+			Kind:       UIEventPasswordMode,
+			Session:    s.Name,
+			PasswordOn: ev.PasswordOn,
+		})
+
+	case telnet.EventLine:
+		s.processIncomingLine(ev.Text, ev.Stripped, false)
+
+	case telnet.EventPrompt:
+		s.processIncomingLine(ev.Text, ev.Stripped, true)
+		if s.Adapter != nil {
+			s.Adapter.OnPrompt(ev.Text, ev.Stripped)
+		}
+		s.dispatchEvent("prompt", ev.Stripped)
+	}
+}
+
+func (s *Session) processIncomingLine(raw, stripped string, isPrompt bool) {
+	// Handle MSP !!SOUND(...) cleanly without blocking the socket loop.
+	if filename, isMSP := sound.ParseMSP(stripped); isMSP {
+		if s.Manager.Sound != nil {
+			s.Manager.Sound.PlayAsync(filename)
+		}
+		return
+	}
+
+	ctx := &automation.LineContext{
+		Raw:      raw,
+		Stripped: stripped,
+	}
+
+	// Run linear-time RE2 triggers before display so triggers can gag or highlight.
+	s.Triggers.Process(ctx)
+
+	if s.Adapter != nil {
+		s.Adapter.OnLine(ctx.Raw, ctx.Stripped)
+	}
+
+	now := time.Now()
+	if !ctx.Gag {
+		s.appendScrollback(OutputLine{
+			Timestamp: now,
+			Raw:       ctx.Raw,
+			Stripped:  ctx.Stripped,
+		})
+		if s.fileLogger != nil {
+			_ = s.fileLogger.WriteLine(now, ctx.Raw, ctx.Stripped)
+		}
+		if s.Manager.Store != nil {
+			s.Manager.Store.LogAsync(storage.LogEntry{
+				Session:   s.Name,
+				Timestamp: now,
+				Context:   s.CurrentRoomContext(),
+				Raw:       ctx.Raw,
+				Stripped:  ctx.Stripped,
+			})
+		}
+		s.Manager.emitUI(UIEvent{
+			Kind:     UIEventLine,
+			Session:  s.Name,
+			Raw:      ctx.Raw,
+			Stripped: ctx.Stripped,
+			IsPrompt: isPrompt,
+		})
+	}
+}
+
+// --- Input pipeline ---
+
+// HandleInput parses and executes a user input line (splitting ';', #commands, speedwalk, aliases, MUD send).
+func (s *Session) HandleInput(line string) {
+	if s.IsPasswordMode() {
+		s.SendSecret(line)
+		s.clearPasswordMode()
+		return
+	}
+
+	if strings.TrimSpace(line) == "" {
+		if s.IsConnected() {
+			s.SendRawCommand("")
+		}
+		return
+	}
+
+	cmdChar := s.Config.CommandChar
+	if cmdChar == "" {
+		cmdChar = "#"
+	}
+
+	// Special case: `## <lua>` shouldn't be split on `;` because Lua code may contain semicolons.
+	trimmed := strings.TrimLeft(line, " \t")
+	if strings.HasPrefix(trimmed, cmdChar+cmdChar) {
+		s.OutputClient(trimmed)
+		if _, err := s.Commands.Execute(trimmed[len(cmdChar):]); err != nil {
+			s.OutputClient(fmt.Sprintf("# Error: %v", err))
+		}
+		return
+	}
+
+	for _, part := range automation.SplitInput(line) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+
+		if strings.HasPrefix(part, cmdChar) {
+			s.OutputClient(part)
+			cmdBody := part[len(cmdChar):]
+
+			// Cross-session shortcut: `#<session_name> <cmd>`
+			if handled, err := s.tryCrossSessionShortcut(cmdBody); handled {
+				if err != nil {
+					s.OutputClient(fmt.Sprintf("# Error: %v", err))
+				}
+				continue
+			}
+
+			found, err := s.Commands.Execute(cmdBody)
+			if err != nil {
+				s.OutputClient(fmt.Sprintf("# Error: %v", err))
+			} else if !found {
+				s.OutputClient(fmt.Sprintf("# Unknown command: %s (try %shelp)", part, cmdChar))
+			}
+			continue
+		}
+
+		// Speedwalk expansion when connected (e.g., 3n2e).
+		if s.IsConnected() {
+			if steps, ok := automation.ExpandSpeedwalk(part); ok && len(steps) > 1 {
+				for _, step := range steps {
+					s.SendRawCommand(step)
+				}
+				continue
+			}
+		}
+
+		// Alias resolution.
+		first, rest, _ := strings.Cut(part, " ")
+		if expanded, matched, err := s.Aliases.Resolve(first, strings.TrimSpace(rest)); matched {
+			if err != nil {
+				s.OutputClient(fmt.Sprintf("# Alias error: %v", err))
+			} else if expanded != "" {
+				s.HandleInput(expanded)
+			}
+			continue
+		}
+
+		if s.IsConnected() {
+			s.SendRawCommand(part)
+		} else {
+			s.OutputClient(fmt.Sprintf("# Not connected (%s). Use %sconnect <name> <host> <port>", part, cmdChar))
+		}
+	}
+}
+
+func (s *Session) tryCrossSessionShortcut(cmdBody string) (bool, error) {
+	target, rest, hasRest := strings.Cut(strings.TrimSpace(cmdBody), " ")
+	if target == "" || !hasRest {
+		return false, nil
+	}
+	// Don't hijack registered commands.
+	for _, c := range s.Commands.List() {
+		if strings.EqualFold(c.Name, target) {
+			return false, nil
+		}
+	}
+	dest, ok := s.Manager.Session(target)
+	if !ok {
+		return false, nil
+	}
+	dest.HandleInput(strings.TrimSpace(rest))
+	return true, nil
+}
+
+// --- Scrollback & state helpers ---
+
+func (s *Session) appendScrollback(line OutputLine) {
+	s.scrollMu.Lock()
+	s.scrollback = append(s.scrollback, line)
+	if len(s.scrollback) > s.maxLines {
+		drop := len(s.scrollback) - s.maxLines
+		s.scrollback = append([]OutputLine(nil), s.scrollback[drop:]...)
+	}
+	if s.Manager.Active() != s {
+		s.unread++
+	}
+	s.scrollMu.Unlock()
+}
+
+// AppendComms records a communication line for the collapsible Comms bar.
+func (s *Session) AppendComms(raw, stripped string) {
+	s.scrollMu.Lock()
+	s.commsLines = append(s.commsLines, OutputLine{
+		Timestamp: time.Now(),
+		Raw:       raw,
+		Stripped:  stripped,
+	})
+	if len(s.commsLines) > s.maxComms {
+		s.commsLines = s.commsLines[len(s.commsLines)-s.maxComms:]
+	}
+	s.scrollMu.Unlock()
+
+	s.Manager.emitUI(UIEvent{
+		Kind:     UIEventComms,
+		Session:  s.Name,
+		Raw:      raw,
+		Stripped: stripped,
+	})
+}
+
+// ScrollbackSnapshot returns a copy of buffered lines.
+func (s *Session) ScrollbackSnapshot() []OutputLine {
+	s.scrollMu.RLock()
+	defer s.scrollMu.RUnlock()
+	out := make([]OutputLine, len(s.scrollback))
+	copy(out, s.scrollback)
+	return out
+}
+
+// CommsSnapshot returns a copy of buffered comms lines.
+func (s *Session) CommsSnapshot() []OutputLine {
+	s.scrollMu.RLock()
+	defer s.scrollMu.RUnlock()
+	out := make([]OutputLine, len(s.commsLines))
+	copy(out, s.commsLines)
+	return out
+}
+
+func (s *Session) UnreadCount() int {
+	s.scrollMu.RLock()
+	defer s.scrollMu.RUnlock()
+	return s.unread
+}
+
+func (s *Session) ClearUnread() {
+	s.scrollMu.Lock()
+	s.unread = 0
+	s.scrollMu.Unlock()
+}
+
+func (s *Session) IsPasswordMode() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.passwordMode
+}
+
+func (s *Session) clearPasswordMode() {
+	s.mu.Lock()
+	was := s.passwordMode
+	s.passwordMode = false
+	c := s.client
+	s.mu.Unlock()
+
+	if c != nil {
+		c.ResetEchoHidden()
+	}
+	if was {
+		s.Manager.emitUI(UIEvent{
+			Kind:       UIEventPasswordMode,
+			Session:    s.Name,
+			PasswordOn: false,
+		})
+	}
+}
+
+func (s *Session) Vitals() mud.GenericVitals {
+	if s.Adapter == nil {
+		return mud.GenericVitals{}
+	}
+	return s.Adapter.Vitals()
+}
+
+func (s *Session) CurrentRoomContext() string {
+	return s.Vitals().RoomVnum
+}
+
+// World returns the shared Atlas graph for this session's MUD.
+func (s *Session) World() *atlas.World {
+	return s.world
+}
+
+// SessionConfig returns a copy of this session's configuration (used by auto-login adapters).
+func (s *Session) SessionConfig() config.SessionConfig {
+	return s.Config
+}
+
+// SendSecret writes a sensitive string (such as an account password or bare Enter) directly to the socket
+// without echoing it to scrollback or recording it in SQLite or rotating file logs.
+func (s *Session) SendSecret(secret string) {
+	s.mu.RLock()
+	c := s.client
+	s.mu.RUnlock()
+	if c == nil {
+		return
+	}
+	_ = c.SendLine(secret)
+	s.clearPasswordMode()
+}
+
+// SetMapStyle updates the preferred minimap rendering style for this session.
+func (s *Session) SetMapStyle(style atlas.MapStyle) {
+	s.mu.Lock()
+	s.mapStyle = style
+	s.mu.Unlock()
+	s.Manager.emitUI(UIEvent{
+		Kind:     UIEventMapStyle,
+		Session:  s.Name,
+		MapStyle: style,
+	})
+}
+
+// SetTileZoom updates the pixel-tile size (e.g., 16, 24, 32) for `#map tiles`.
+func (s *Session) SetTileZoom(px int) {
+	s.Manager.emitUI(UIEvent{
+		Kind:     UIEventTileZoom,
+		Session:  s.Name,
+		TileZoom: px,
+	})
+}
+
+func (s *Session) MapStyle() atlas.MapStyle {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mapStyle
+}
+
+// --- lua.Host interface implementation ---
+
+func (s *Session) SessionName() string { return s.Name }
+
+func (s *Session) IsConnected() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.connected
+}
+
+func (s *Session) SendRawCommand(cmd string) {
+	s.mu.RLock()
+	c := s.client
+	pw := s.passwordMode
+	s.mu.RUnlock()
+
+	if c == nil {
+		s.OutputClient("# Not connected.")
+		return
+	}
+	if err := c.SendLine(cmd); err != nil {
+		s.OutputClient(fmt.Sprintf("# Send failed: %v", err))
+		return
+	}
+	if !pw && cmd != "" {
+		// Echo user command in subtle italic gray.
+		echo := "\x1b[3;90m» " + cmd + "\x1b[0m"
+		s.appendScrollback(OutputLine{
+			Timestamp: time.Now(),
+			Raw:       echo,
+			Stripped:  "» " + cmd,
+			IsClient:  true,
+		})
+		s.Manager.emitUI(UIEvent{
+			Kind:     UIEventLine,
+			Session:  s.Name,
+			Raw:      echo,
+			Stripped: "» " + cmd,
+			IsClient: true,
+		})
+	}
+}
+
+func (s *Session) OutputClient(text string) {
+	for _, line := range strings.Split(text, "\n") {
+		raw := "\x1b[36m" + line + "\x1b[0m"
+		s.appendScrollback(OutputLine{
+			Timestamp: time.Now(),
+			Raw:       raw,
+			Stripped:  line,
+			IsClient:  true,
+		})
+		s.Manager.emitUI(UIEvent{
+			Kind:     UIEventLine,
+			Session:  s.Name,
+			Raw:      raw,
+			Stripped: line,
+			IsClient: true,
+		})
+	}
+}
+
+func (s *Session) AddTrigger(t *automation.Trigger) (string, error) { return s.Triggers.Add(t) }
+func (s *Session) RemoveTriggersBySource(src string) int           { return s.Triggers.RemoveBySource(src) }
+func (s *Session) SetAlias(a *automation.Alias)                    { s.Aliases.Set(a) }
+func (s *Session) RemoveAliasesBySource(src string) int            { return s.Aliases.RemoveBySource(src) }
+func (s *Session) RegisterCommand(c *automation.Command)           { s.Commands.Register(c) }
+func (s *Session) RemoveCommandsBySource(src string) int           { return s.Commands.RemoveBySource(src) }
+func (s *Session) AddTicker(t *automation.Ticker) string           { return s.Tickers.Add(t) }
+func (s *Session) RemoveTickersBySource(src string) int            { return s.Tickers.RemoveBySource(src) }
+func (s *Session) EnqueueTask(t automation.Task) uint64            { return s.Queue.Add(t) }
+func (s *Session) FlushQueue(q string) int                         { return s.Queue.Flush(q) }
+func (s *Session) GMCPValue(pkg string) (any, bool)                { return s.GMCP.Value(pkg) }
+func (s *Session) MSDPValue(v string) (any, bool)                  { return s.MSDP.Value(v) }
+func (s *Session) ListSessions() []string                          { return s.Manager.SessionNames() }
+
+func (s *Session) GetKV(key string) (string, bool, error) {
+	if s.Manager.Store == nil {
+		return "", false, nil
+	}
+	return s.Manager.Store.GetKV("session:"+s.Name, key)
+}
+
+func (s *Session) SetKV(key, val string) error {
+	if s.Manager.Store == nil {
+		return nil
+	}
+	return s.Manager.Store.SetKV("session:"+s.Name, key, val)
+}
+
+func (s *Session) SendToSession(target, line string) error {
+	dest, ok := s.Manager.Session(target)
+	if !ok {
+		return fmt.Errorf("unknown session %q", target)
+	}
+	dest.HandleInput(line)
+	return nil
+}
+
+func (s *Session) SubscribeEvent(eventType, source string, fn func(any)) {
+	s.evMu.Lock()
+	s.evSubs[eventType] = append(s.evSubs[eventType], eventSub{source: source, fn: fn})
+	s.evMu.Unlock()
+}
+
+func (s *Session) UnsubscribeEventsBySource(source string) int {
+	s.evMu.Lock()
+	defer s.evMu.Unlock()
+	removed := 0
+	for k, subs := range s.evSubs {
+		kept := subs[:0]
+		for _, sub := range subs {
+			if sub.source == source {
+				removed++
+				continue
+			}
+			kept = append(kept, sub)
+		}
+		s.evSubs[k] = kept
+	}
+	return removed
+}
+
+func (s *Session) dispatchEvent(eventType string, payload any) {
+	s.evMu.RLock()
+	subs := append([]eventSub(nil), s.evSubs[eventType]...)
+	s.evMu.RUnlock()
+	for _, sub := range subs {
+		if sub.fn != nil {
+			sub.fn(payload)
+		}
+	}
+}
+
+// --- Built-in #commands ---
+
+func (s *Session) registerBuiltinCommands() {
+	s.Commands.Register(&automation.Command{
+		Name:        "help",
+		Description: "List available client commands",
+		Handler: func(args string) error {
+			var b strings.Builder
+			b.WriteString("Abacura Go Commands:\n")
+			for _, c := range s.Commands.List() {
+				fmt.Fprintf(&b, "  %-14s %s\n", "#"+c.Name, c.Description)
+			}
+			b.WriteString("  #<session> cmd Send command directly to another session\n")
+			b.WriteString("  ## <lua>       Evaluate Lua expression in this session\n")
+			s.OutputClient(strings.TrimRight(b.String(), "\n"))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "connect",
+		Description: "Connect to a MUD: #connect <name> [host] [port] [tls|kallisti]",
+		Handler: func(args string) error {
+			fields := strings.Fields(args)
+			if len(fields) == 0 {
+				return fmt.Errorf("usage: #connect <name> [host] [port] [tls|kallisti]")
+			}
+			name := fields[0]
+			var host, mudName string
+			var port int
+			var useTLS bool
+			if len(fields) >= 2 {
+				host = fields[1]
+			}
+			if len(fields) >= 3 {
+				p, err := strconv.Atoi(fields[2])
+				if err != nil {
+					return fmt.Errorf("invalid port %q", fields[2])
+				}
+				port = p
+			}
+			for _, extra := range fields[min(3, len(fields)):] {
+				if strings.EqualFold(extra, "tls") {
+					useTLS = true
+				} else {
+					mudName = strings.ToLower(extra)
+				}
+			}
+			_, err := s.Manager.ConnectWithMUD(name, host, port, useTLS, mudName)
+			return err
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "disconnect",
+		Description: "Disconnect current session",
+		Handler: func(args string) error {
+			s.Disconnect()
+			s.OutputClient("# Disconnected.")
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "session",
+		Description: "List sessions or switch: #session [name]",
+		Handler: func(args string) error {
+			name := strings.TrimSpace(args)
+			if name == "" {
+				var b strings.Builder
+				b.WriteString("Sessions:\n")
+				active := s.Manager.Active()
+				for _, n := range s.Manager.SessionNames() {
+					ses, _ := s.Manager.Session(n)
+					mark := "  "
+					if active != nil && active.Name == n {
+						mark = "> "
+					}
+					status := "disconnected"
+					if ses.IsConnected() {
+						status = "connected"
+					}
+					addr := "lobby"
+					if ses.Config.Host != "" {
+						addr = fmt.Sprintf("%s:%d", ses.Config.Host, ses.Config.Port)
+					}
+					fmt.Fprintf(&b, "%s%-14s %-24s [%s]\n", mark, n, addr, status)
+				}
+				s.OutputClient(strings.TrimRight(b.String(), "\n"))
+				return nil
+			}
+			if !s.Manager.SetActive(name) {
+				return fmt.Errorf("unknown session %q", name)
+			}
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "all",
+		Description: "Broadcast a command to all connected sessions: #all <cmd>",
+		Handler: func(args string) error {
+			if strings.TrimSpace(args) == "" {
+				return fmt.Errorf("usage: #all <command>")
+			}
+			count := 0
+			for _, n := range s.Manager.SessionNames() {
+				ses, _ := s.Manager.Session(n)
+				if ses.IsConnected() {
+					ses.HandleInput(args)
+					count++
+				}
+			}
+			s.OutputClient(fmt.Sprintf("# Broadcast to %d connected session(s).", count))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "#",
+		Description: "Evaluate Lua code in this session: ## <expr>",
+		Handler: func(args string) error {
+			res, err := s.Lua.Eval(args)
+			if err != nil {
+				return err
+			}
+			if res != "" {
+				s.OutputClient("=> " + res)
+			}
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "reload",
+		Description: "Hot-reload config and Lua scripts",
+		Handler: func(args string) error {
+			if err := s.Manager.Config.Reload(); err != nil {
+				s.OutputClient(fmt.Sprintf("# Config reload warning: %v", err))
+			}
+			reloaded, errs := s.Lua.ReloadAll(true)
+			for _, err := range errs {
+				s.OutputClient(fmt.Sprintf("# Lua reload error: %v", err))
+			}
+			s.OutputClient(fmt.Sprintf("# Reloaded config and %d Lua script(s).", len(reloaded)))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "alias",
+		Description: "List or set alias: #alias [name] [expansion]",
+		Handler: func(args string) error {
+			if strings.TrimSpace(args) == "" {
+				list := s.Aliases.List()
+				if len(list) == 0 {
+					s.OutputClient("# No aliases defined.")
+					return nil
+				}
+				var b strings.Builder
+				b.WriteString("Aliases:\n")
+				for _, a := range list {
+					fmt.Fprintf(&b, "  %-12s -> %s\n", a.Name, a.Expansion)
+				}
+				s.OutputClient(strings.TrimRight(b.String(), "\n"))
+				return nil
+			}
+			name, exp, found := strings.Cut(strings.TrimSpace(args), " ")
+			if !found {
+				if s.Aliases.Remove(name) {
+					s.OutputClient(fmt.Sprintf("# Removed alias %q.", name))
+				} else {
+					s.OutputClient(fmt.Sprintf("# Alias %q not found.", name))
+				}
+				return nil
+			}
+			s.Aliases.Set(&automation.Alias{Name: name, Expansion: strings.TrimSpace(exp), Source: "user"})
+			s.OutputClient(fmt.Sprintf("# Alias %q -> %q", name, strings.TrimSpace(exp)))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "action",
+		Description: "List triggers or add quick trigger: #action [pattern :: command]",
+		Handler: func(args string) error {
+			if strings.TrimSpace(args) == "" {
+				list := s.Triggers.List()
+				if len(list) == 0 {
+					s.OutputClient("# No triggers registered.")
+					return nil
+				}
+				var b strings.Builder
+				b.WriteString("Triggers:\n")
+				for _, t := range list {
+					fmt.Fprintf(&b, "  [%3d] %-12s /%s/ (%s)\n", t.Priority, t.ID, t.Pattern, t.Source)
+				}
+				s.OutputClient(strings.TrimRight(b.String(), "\n"))
+				return nil
+			}
+			pat, cmd, ok := strings.Cut(args, "::")
+			if !ok {
+				return fmt.Errorf("usage: #action <regex> :: <command>")
+			}
+			pat = strings.TrimSpace(pat)
+			cmd = strings.TrimSpace(cmd)
+			id, err := s.Triggers.Add(&automation.Trigger{
+				Source:  "user",
+				Pattern: pat,
+				Callback: func(_ *automation.LineContext, _ []string) {
+					s.HandleInput(cmd)
+				},
+			})
+			if err != nil {
+				return err
+			}
+			s.OutputClient(fmt.Sprintf("# Added trigger %s: /%s/ -> %s", id, pat, cmd))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "queue",
+		Description: "View, add, or flush priority task queue: #queue [flush | <q> <cmd>]",
+		Handler: func(args string) error {
+			trimmed := strings.TrimSpace(args)
+			if trimmed == "" {
+				snap := s.Queue.Snapshot()
+				if len(snap.Tasks) == 0 {
+					s.OutputClient("# Queue is empty.")
+					return nil
+				}
+				var b strings.Builder
+				b.WriteString("Task Queue:\n")
+				for _, t := range snap.Tasks {
+					fmt.Fprintf(&b, "  #%-4d [%-8s p=%2d] %s (dur=%s)\n", t.ID, t.Queue, t.Priority, t.Cmd, t.Duration)
+				}
+				s.OutputClient(strings.TrimRight(b.String(), "\n"))
+				return nil
+			}
+			if strings.HasPrefix(trimmed, "flush") {
+				q := strings.TrimSpace(strings.TrimPrefix(trimmed, "flush"))
+				n := s.Queue.Flush(q)
+				s.OutputClient(fmt.Sprintf("# Flushed %d task(s).", n))
+				return nil
+			}
+			q, cmd, ok := strings.Cut(trimmed, " ")
+			if !ok {
+				return fmt.Errorf("usage: #queue <queue_name> <command>")
+			}
+			id := s.Queue.Add(automation.Task{
+				Cmd:      strings.TrimSpace(cmd),
+				Queue:    q,
+				Duration: automation.DefaultTaskDuration,
+				Tag:      "user",
+			})
+			s.OutputClient(fmt.Sprintf("# Queued #%d [%s]: %s", id, q, strings.TrimSpace(cmd)))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "search",
+		Description: "Full-text FTS5 log search: #search <query>",
+		Handler: func(args string) error {
+			if s.Manager.Store == nil {
+				return fmt.Errorf("storage not enabled")
+			}
+			s.Manager.Store.Flush()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			entries, err := s.Manager.Store.SearchLogs(ctx, s.Name, args, 25)
+			if err != nil {
+				return err
+			}
+			if len(entries) == 0 {
+				s.OutputClient("# No matching log entries.")
+				return nil
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "Search results for %q (%d):\n", args, len(entries))
+			for _, e := range entries {
+				fmt.Fprintf(&b, "  [%s] %s\n", e.Timestamp.Format("15:04:05"), e.Stripped)
+			}
+			s.OutputClient(strings.TrimRight(b.String(), "\n"))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "gmcp",
+		Description: "Inspect cached GMCP packages: #gmcp [package]",
+		Handler: func(args string) error {
+			pkg := strings.TrimSpace(args)
+			if pkg == "" {
+				snap := s.GMCP.Snapshot()
+				keys := make([]string, 0, len(snap))
+				for k := range snap {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				s.OutputClient("GMCP Packages: " + strings.Join(keys, ", "))
+				return nil
+			}
+			v, ok := s.GMCP.Value(pkg)
+			if !ok {
+				return fmt.Errorf("GMCP package %q not received", pkg)
+			}
+			b, _ := json.MarshalIndent(v, "", "  ")
+			s.OutputClient(fmt.Sprintf("GMCP %s:\n%s", pkg, string(b)))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "msdp",
+		Description: "Inspect cached MSDP variables: #msdp [var]",
+		Handler: func(args string) error {
+			key := strings.TrimSpace(args)
+			if key == "" {
+				snap := s.MSDP.Snapshot()
+				keys := make([]string, 0, len(snap))
+				for k := range snap {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				s.OutputClient("MSDP Variables: " + strings.Join(keys, ", "))
+				return nil
+			}
+			v, ok := s.MSDP.Value(key)
+			if !ok {
+				return fmt.Errorf("MSDP variable %q not received", key)
+			}
+			b, _ := json.MarshalIndent(v, "", "  ")
+			s.OutputClient(fmt.Sprintf("MSDP %s:\n%s", key, string(b)))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "map",
+		Description: "Set map style or zoom: #map <auto|tiles|5x3|3x3|1x1|wilderness> | #map zoom <16|24|32|40>",
+		Handler: func(args string) error {
+			fields := strings.Fields(strings.ToLower(strings.TrimSpace(args)))
+			if len(fields) == 0 {
+				return fmt.Errorf("usage: #map <auto|tiles|5x3|3x3|1x1|wilderness> | #map zoom <16|24|32|40>")
+			}
+			if fields[0] == "zoom" && len(fields) >= 2 {
+				px, err := strconv.Atoi(fields[1])
+				if err != nil || px < 12 || px > 64 {
+					return fmt.Errorf("zoom must be between 12 and 64 pixels")
+				}
+				s.SetTileZoom(px)
+				s.OutputClient(fmt.Sprintf("# Map pixel-tile zoom set to %dpx.", px))
+				return nil
+			}
+			st := atlas.MapStyle(fields[0])
+			switch st {
+			case atlas.MapStyleAuto, atlas.MapStyleTiles, atlas.MapStyle5x3, atlas.MapStyle3x3, atlas.MapStyle1x1, atlas.MapStyleWilderness:
+				s.SetMapStyle(st)
+				s.OutputClient(fmt.Sprintf("# Map style set to %q (press F8 for full-screen big map).", st))
+				return nil
+			default:
+				return fmt.Errorf("usage: #map <auto|tiles|5x3|3x3|1x1|wilderness> | #map zoom <16|24|32|40>")
+			}
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "save-session",
+		Description: "Save current session profile to config.toml: #save-session [account] [character]",
+		Handler: func(args string) error {
+			if s.Name == "null" || s.Config.Host == "" {
+				return fmt.Errorf("connect to a MUD first before saving session")
+			}
+			sc := s.Config
+			fields := strings.Fields(args)
+			if len(fields) >= 1 {
+				sc.AccountName = fields[0]
+			}
+			if len(fields) >= 2 {
+				sc.CharacterName = fields[1]
+			}
+			if sc.PasswordEnv == "" {
+				sc.PasswordEnv = "MUD_PASSWORD"
+			}
+			sc.AutoReconnect = true
+			s.Config = sc
+			if err := s.Manager.Config.SaveSession(s.Name, sc); err != nil {
+				return err
+			}
+			s.OutputClient(fmt.Sprintf("# Saved session %q (%s:%d mud=%s account=%q char=%q) to %s",
+				s.Name, sc.Host, sc.Port, sc.MUD, sc.AccountName, sc.CharacterName, s.Manager.Config.FilePath))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "quit",
+		Description: "Exit Abacura cleanly",
+		Handler: func(args string) error {
+			s.Manager.emitUI(UIEvent{Kind: UIEventQuit})
+			return nil
+		},
+	})
+}
