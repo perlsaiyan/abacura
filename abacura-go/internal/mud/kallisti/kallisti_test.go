@@ -69,8 +69,16 @@ func TestWildernessGridHoleAndCoordinates(t *testing.T) {
 func TestKallistiGMCPMSDPAndRoomWatcher(t *testing.T) {
 	a := New()
 
-	// Feed GMCP vitals & unknown package (must not fail).
+	// Feed GMCP vitals, mount, & unknown package (must not fail).
 	a.OnGMCP("Char.Vitals", nil, map[string]any{"hp": 1200, "maxhp": 1500, "mana": 800, "maxmana": 1000})
+	a.OnGMCP("Char.Mount", nil, map[string]any{"mounted": true, "name": "the fire drake", "health": 19189, "maxhealth": 19189, "stamina": 2043, "maxstamina": 2043})
+	if st := a.Snapshot(); st.MountName != "the fire drake" || st.MountHP != 19189 || st.MountSP != 2043 {
+		t.Fatalf("unexpected mount snapshot: %+v", st)
+	}
+	a.OnGMCP("Char.Mount", nil, map[string]any{"mounted": false})
+	if st := a.Snapshot(); st.MountName != "" || st.MountHP != 0 {
+		t.Fatalf("expected cleared mount after mounted=false, got %+v", st)
+	}
 	a.OnGMCP("Char.Worth", nil, map[string]any{"gold": 50000, "bank_gold": 125000, "qpoints": 42, "bank_qpoints": 100})
 	a.OnGMCP("Future.UnknownPkg", nil, map[string]any{"foo": "bar"})
 

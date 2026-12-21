@@ -944,6 +944,26 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			case bool:
 				if !mv {
 					a.state.MountName = ""
+					a.state.MountHP = 0
+					a.state.MountHPMax = 0
+					a.state.MountSP = 0
+					a.state.MountSPMax = 0
+				} else {
+					if s, ok := strField(m, "name"); ok {
+						a.state.MountName = s
+					}
+					if n, ok := intField(m, "health"); ok {
+						a.state.MountHP = n
+					}
+					if n, ok := intField(m, "maxhealth"); ok {
+						a.state.MountHPMax = n
+					}
+					if n, ok := intField(m, "stamina"); ok {
+						a.state.MountSP = n
+					}
+					if n, ok := intField(m, "maxstamina"); ok {
+						a.state.MountSPMax = n
+					}
 				}
 			case string:
 				a.state.MountName = mv
