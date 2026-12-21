@@ -17,13 +17,24 @@ func init() {
 	})
 }
 
+type msdpRoomDraft struct {
+	hasArea  bool
+	area     string
+	hasName  bool
+	name     string
+	hasExits bool
+	exits    map[string]string
+}
+
 // Adapter provides MUD-agnostic support for standard GMCP (Char.Vitals, Char.Status, Room.Info)
 // and common MSDP variables (HEALTH, HEALTH_MAX, MANA, MANA_MAX, ROOM_NAME, ROOM_VNUM, etc.).
 type Adapter struct {
-	mu     sync.RWMutex
-	vitals mud.GenericVitals
-	api    mud.SessionAPI
-	exits  map[string]string
+	mu        sync.RWMutex
+	vitals    mud.GenericVitals
+	api       mud.SessionAPI
+	exits     map[string]string
+	hasGMCP   bool
+	msdpDraft msdpRoomDraft
 }
 
 func New() *Adapter {
@@ -43,12 +54,8 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 	a.mu.Unlock()
 }
 
-func (a *Adapter) OnLine(raw, stripped string) {}
-func (a *Adapter) OnPrompt(raw, stripped string) {
-	a.mu.Lock()
-	a.syncRoomToAtlasLocked()
-	a.mu.Unlock()
-}
+func (a *Adapter) OnLine(raw, stripped string)   {}
+func (a *Adapter) OnPrompt(raw, stripped string) {}
 
 func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 	m, ok := decoded.(map[string]any)
@@ -102,6 +109,8 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			a.vitals.Gold = v
 		}
 	case "room.info":
+		a.hasGMCP = true
+		a.msdpDraft = msdpRoomDraft{}
 		if s, ok := asString(m, "name"); ok {
 			a.vitals.RoomName = s
 		}
@@ -176,19 +185,45 @@ func (a *Adapter) OnMSDP(variable string, value any) {
 			a.vitals.Gold = n
 		}
 	case "ROOM_NAME":
-		a.vitals.RoomName = s
+		if a.hasGMCP {
+			return
+		}
+		a.msdpDraft.hasName = true
+		a.msdpDraft.name = s
 	case "ROOM_VNUM":
+		if a.hasGMCP {
+			return
+		}
 		a.vitals.RoomVnum = s
+		if a.msdpDraft.hasArea {
+			a.vitals.AreaName = a.msdpDraft.area
+		}
+		if a.msdpDraft.hasName {
+			a.vitals.RoomName = a.msdpDraft.name
+		}
+		if a.msdpDraft.hasExits {
+			a.exits = a.msdpDraft.exits
+		}
+		a.msdpDraft = msdpRoomDraft{}
+		a.syncRoomToAtlasLocked()
 	case "AREA_NAME":
-		a.vitals.AreaName = s
+		if a.hasGMCP {
+			return
+		}
+		a.msdpDraft.hasArea = true
+		a.msdpDraft.area = s
 	case "ROOM_EXITS":
-		// MSDP sends ROOM_EXITS before ROOM_VNUM alphabetically; save on GMCP Room.Info or OnPrompt.
+		if a.hasGMCP {
+			return
+		}
+		// Buffer alphabetical MSDP exits until ROOM_VNUM arrives.
 		if tbl, ok := value.(map[string]any); ok {
 			ex := make(map[string]string, len(tbl))
 			for k, v := range tbl {
 				ex[k] = fmt.Sprint(v)
 			}
-			a.exits = ex
+			a.msdpDraft.hasExits = true
+			a.msdpDraft.exits = ex
 		}
 	case "OPPONENT_NAME":
 		a.vitals.Opponent = s
