@@ -1115,6 +1115,13 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 	case "Char.Name":
 		if isMap {
 			if s, ok := strField(m, "name"); ok {
+				if a.state.Name != "" && !strings.EqualFold(a.state.Name, s) {
+					a.state.Group = nil
+					a.state.GroupLevel = 0
+					a.state.Affects = make(map[string]string)
+					a.state.Opponent = ""
+					a.state.OpponentNum = 0
+				}
 				a.state.Name = s
 			}
 		}
@@ -1293,11 +1300,16 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 		}
 	case "Char.Group":
 		if isMap {
-			if n, ok := intField(m, "level"); ok {
-				a.state.GroupLevel = n
-			}
-			if rawMems, ok := m["members"].([]any); ok {
-				a.state.Group = parseGroupMembers(rawMems)
+			if grouped, ok := m["grouped"].(bool); ok && !grouped {
+				a.state.Group = nil
+				a.state.GroupLevel = 0
+			} else {
+				if n, ok := intField(m, "level"); ok {
+					a.state.GroupLevel = n
+				}
+				if rawMems, ok := m["members"].([]any); ok {
+					a.state.Group = parseGroupMembers(rawMems)
+				}
 			}
 		}
 	case "Char.Mount":

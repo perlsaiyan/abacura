@@ -347,4 +347,17 @@ func TestAccountMenuSwitchCommandAndRosterParsing(t *testing.T) {
 	if len(got) != 1 || got[0].Name != "Krug" || got[0].Level != 99 || got[0].Group != "Zeef 13" {
 		t.Fatalf("unexpected parsed AccountChar: %+v", got)
 	}
+
+	// Verify Char.Group {"grouped":false} clears stale group from previous character.
+	a.OnGMCP("Char.Group", nil, map[string]any{
+		"grouped": true,
+		"members": []any{map[string]any{"name": "Pif", "class": "DRU", "health": 100}},
+	})
+	if len(a.Snapshot().Group) != 1 {
+		t.Fatalf("expected 1 group member before solo login")
+	}
+	a.OnGMCP("Char.Group", nil, map[string]any{"grouped": false})
+	if len(a.Snapshot().Group) != 0 {
+		t.Fatalf("expected group cleared on grouped=false, got %+v", a.Snapshot().Group)
+	}
 }
