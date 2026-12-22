@@ -399,3 +399,44 @@ func TestThemeManagerLiveSwitchAndViewColors(t *testing.T) {
 		t.Fatalf("expected terminal theme to clear View BackgroundColor/ForegroundColor")
 	}
 }
+
+func TestCommsPanelUnreadBadgeAndToggle(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.FilePath = filepath.Join(dir, "config.toml")
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	m := NewAppModel(mgr)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	// Receive comms while F4 panel is closed -> unreadComms increments and badge appears in tab bar.
+	m.Update(EngineMsg{Event: engine.UIEvent{
+		Kind:    engine.UIEventComms,
+		Session: "null",
+		Raw:     "[21:35] <Gossip: Puff> 'hello world'",
+	}})
+	sv := m.ensureView("null")
+	if sv.unreadComms != 1 {
+		t.Fatalf("expected unreadComms=1, got %d", sv.unreadComms)
+	}
+	if !strings.Contains(m.renderTabBar(), "F4:Comms(+1)") {
+		t.Fatalf("expected F4:Comms(+1) badge in tab bar, got %q", m.renderTabBar())
+	}
+
+	// Press F4 -> panel opens, unread clears, message renders in CommsBox.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF4})
+	if !m.showComms {
+		t.Fatalf("expected showComms=true after F4")
+	}
+	if sv.unreadComms != 0 {
+		t.Fatalf("expected unreadComms=0 after opening F4, got %d", sv.unreadComms)
+	}
+	bar := m.renderCommsBar(m.commsHeight())
+	if !strings.Contains(bar, "Comms (F4)") || !strings.Contains(bar, "hello world") {
+		t.Fatalf("expected comms bar header & message, got %q", bar)
+	}
+}

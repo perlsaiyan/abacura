@@ -125,6 +125,7 @@ type Adapter struct {
 	wild           WildernessGrid
 	vmap           *VirtualMapper
 	wmap           *WildernessRadarParser
+	comms          *CommsRouter
 	watcher        RoomWatcher
 	odometer       *Odometer
 	api            mud.SessionAPI
@@ -148,6 +149,7 @@ func New() *Adapter {
 		pendingFlags: make(map[string]map[string]bool),
 		vmap:         newVirtualMapper(),
 		wmap:         newWildernessRadarParser(),
+		comms:        NewCommsRouter(),
 		odometer:     NewOdometer(),
 	}
 }
@@ -1111,6 +1113,51 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 			return nil
 		},
 	})
+
+	// #comms / #commstog — filter channels and speakers routed to the F4 Comms panel
+	handleCommsCmd := func(args string) error {
+		fields := strings.Fields(strings.TrimSpace(args))
+		if len(fields) == 0 || strings.EqualFold(fields[0], "status") {
+			api.OutputClient("# " + a.comms.Status())
+			return nil
+		}
+		sub := strings.ToLower(fields[0])
+		switch {
+		case (sub == "channel" || sub == "ch") && len(fields) >= 3:
+			on := strings.EqualFold(fields[2], "on")
+			a.comms.SetChannel(fields[1], on)
+			api.OutputClient(fmt.Sprintf("# [comms] Channel %q -> %s", strings.ToLower(fields[1]), map[bool]string{true: "ON", false: "OFF"}[on]))
+		case (sub == "speaker" || sub == "sp") && len(fields) >= 3:
+			on := strings.EqualFold(fields[2], "on")
+			a.comms.SetSpeaker(fields[1], on)
+			api.OutputClient(fmt.Sprintf("# [comms] Speaker %q -> %s", strings.ToLower(fields[1]), map[bool]string{true: "ON (ungagged)", false: "OFF (gagged)"}[on]))
+		case sub == "gag" && len(fields) >= 2:
+			a.comms.SetSpeaker(fields[1], false)
+			api.OutputClient(fmt.Sprintf("# [comms] Gagged speaker %q in Comms panel.", strings.ToLower(fields[1])))
+		case sub == "ungag" && len(fields) >= 2:
+			a.comms.SetSpeaker(fields[1], true)
+			api.OutputClient(fmt.Sprintf("# [comms] Ungagged speaker %q in Comms panel.", strings.ToLower(fields[1])))
+		case len(fields) >= 2 && (strings.EqualFold(fields[1], "on") || strings.EqualFold(fields[1], "off")):
+			on := strings.EqualFold(fields[1], "on")
+			a.comms.SetChannel(sub, on)
+			api.OutputClient(fmt.Sprintf("# [comms] Channel %q -> %s", sub, map[bool]string{true: "ON", false: "OFF"}[on]))
+		default:
+			api.OutputClient("# " + a.comms.Status())
+		}
+		return nil
+	}
+	api.RegisterCommand(&automation.Command{
+		Name:        "comms",
+		Description: "Configure F4 Comms panel filters: #comms [status | <channel> on|off | gag|ungag <speaker>]",
+		Source:      "kallisti",
+		Handler:     handleCommsCmd,
+	})
+	api.RegisterCommand(&automation.Command{
+		Name:        "commstog",
+		Description: "Legacy alias for #comms: #commstog channel|speaker <name> on|off",
+		Source:      "kallisti",
+		Handler:     handleCommsCmd,
+	})
 }
 
 // --- Protocol handlers (both GMCP and MSDP supported cleanly) ---
@@ -1647,8 +1694,15 @@ func (a *Adapter) OnLine(raw, stripped string) {
 		a.wmap.OnLine(w, a.state.RoomVnum, stripped)
 	}
 	area := a.state.AreaName
+	api := a.api
 	a.watcher.OnLine(raw, stripped, area)
 	a.mu.Unlock()
+
+	if api != nil && a.comms != nil {
+		if cRaw, cStripped, _, ok := a.comms.Route(raw, stripped, time.Now()); ok {
+			api.AppendComms(cRaw, cStripped)
+		}
+	}
 }
 
 func (a *Adapter) applyPendingFlagsToRoomLocked(w *atlas.World, vnum string) {

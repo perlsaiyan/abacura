@@ -61,7 +61,9 @@ type tabHitBox struct {
 
 type sessionView struct {
 	scroll       *ScrollView
+	commsScroll  *ScrollView
 	comms        []string
+	unreadComms  int
 	aiEntries    []ai.CopilotEntry
 	aiStreaming  string
 	vitals       mud.GenericVitals
@@ -84,16 +86,17 @@ type sessionView struct {
 }
 
 type persistedLayout struct {
-	LeftWidth  int            `json:"left_width"`
-	RightWidth int            `json:"right_width"`
-	AIWidth    int            `json:"ai_width"`
-	MapHeight  int            `json:"map_height"`
-	TileZoom   int            `json:"tile_zoom"`
-	ShowLeft   bool           `json:"show_left"`
-	ShowRight  bool           `json:"show_right"`
-	ShowComms  bool           `json:"show_comms"`
-	ShowAI     bool           `json:"show_ai"`
-	MapStyle   atlas.MapStyle `json:"map_style"`
+	LeftWidth   int            `json:"left_width"`
+	RightWidth  int            `json:"right_width"`
+	AIWidth     int            `json:"ai_width"`
+	MapHeight   int            `json:"map_height"`
+	CommsHeight int            `json:"comms_height,omitempty"`
+	TileZoom    int            `json:"tile_zoom"`
+	ShowLeft    bool           `json:"show_left"`
+	ShowRight   bool           `json:"show_right"`
+	ShowComms   bool           `json:"show_comms"`
+	ShowAI      bool           `json:"show_ai"`
+	MapStyle    atlas.MapStyle `json:"map_style"`
 }
 
 // AppModel is the root Bubble Tea v2 model for Abacura.
@@ -116,14 +119,15 @@ type AppModel struct {
 	showBigMap       bool
 	settingsModal    *SettingsModal
 
-	// Draggable sidebar widths & map height (persisted to SQLite kv_state).
+	// Draggable sidebar widths & map/comms heights (persisted to SQLite kv_state).
 	leftWidth       int
 	rightWidth      int
 	aiWidth         int
 	mapHeight       int
+	commsHeightPref int
 	tileZoom        int
 	defaultMapStyle atlas.MapStyle
-	dragTarget      string // "", "left", "right", "ai", "map"
+	dragTarget      string // "", "left", "right", "ai", "map", "comms"
 
 	pendingAI []ai.PendingAction
 
@@ -172,6 +176,7 @@ func NewAppModel(mgr *engine.Manager) *AppModel {
 		rightWidth:       30,
 		aiWidth:          34,
 		mapHeight:        12,
+		commsHeightPref:  7,
 		tileZoom:         24,
 		defaultMapStyle:  atlas.MapStyleAuto,
 		gfxProtocol:      graphics.DetectProtocol(mgr.Config.Global.GraphicsProtocol),
@@ -209,6 +214,9 @@ func (m *AppModel) loadLayout() {
 	if pl.MapHeight >= 3 && pl.MapHeight <= 60 {
 		m.mapHeight = pl.MapHeight
 	}
+	if pl.CommsHeight >= 5 && pl.CommsHeight <= 30 {
+		m.commsHeightPref = pl.CommsHeight
+	}
 	if pl.TileZoom >= 12 && pl.TileZoom <= 64 {
 		m.tileZoom = pl.TileZoom
 	}
@@ -223,16 +231,17 @@ func (m *AppModel) loadLayout() {
 
 func (m *AppModel) saveLayout() {
 	b, err := json.Marshal(persistedLayout{
-		LeftWidth:  m.leftWidth,
-		RightWidth: m.rightWidth,
-		AIWidth:    m.aiWidth,
-		MapHeight:  m.mapHeight,
-		TileZoom:   m.tileZoom,
-		ShowLeft:   m.showLeftSidebar,
-		ShowRight:  m.showRightSidebar,
-		ShowComms:  m.showComms,
-		ShowAI:     m.showAIDrawer,
-		MapStyle:   m.defaultMapStyle,
+		LeftWidth:   m.leftWidth,
+		RightWidth:  m.rightWidth,
+		AIWidth:     m.aiWidth,
+		MapHeight:   m.mapHeight,
+		CommsHeight: m.commsHeightPref,
+		TileZoom:    m.tileZoom,
+		ShowLeft:    m.showLeftSidebar,
+		ShowRight:   m.showRightSidebar,
+		ShowComms:   m.showComms,
+		ShowAI:      m.showAIDrawer,
+		MapStyle:    m.defaultMapStyle,
 	})
 	if err == nil {
 		m.mgr.SaveLayout(string(b))
@@ -248,9 +257,10 @@ func (m *AppModel) ensureView(name string) *sessionView {
 		maxLines = 10000
 	}
 	sv := &sessionView{
-		scroll:   NewScrollView(maxLines),
-		mapStyle: m.defaultMapStyle,
-		histIdx:  -1,
+		scroll:      NewScrollView(maxLines),
+		commsScroll: NewScrollView(1000),
+		mapStyle:    m.defaultMapStyle,
+		histIdx:     -1,
 	}
 	if ses, ok := m.mgr.Session(name); ok {
 		sv.connected = ses.IsConnected()
@@ -264,6 +274,7 @@ func (m *AppModel) ensureView(name string) *sessionView {
 		}
 		for _, c := range ses.CommsSnapshot() {
 			sv.comms = append(sv.comms, c.Raw)
+			sv.commsScroll.Append(fixDarkBlackANSI(c.Raw))
 		}
 	}
 	if m.mgr.AI != nil {
@@ -352,6 +363,15 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if sv := m.views[m.activeSession]; sv != nil {
+			commsH := m.commsHeight()
+			if commsH > 0 && mouse.Y >= 1 && mouse.Y < 1+commsH {
+				if mouse.Button == tea.MouseWheelUp {
+					sv.commsScroll.ScrollUp(2)
+				} else if mouse.Button == tea.MouseWheelDown {
+					sv.commsScroll.ScrollDown(2)
+				}
+				return m, nil
+			}
 			if mouse.Button == tea.MouseWheelUp {
 				sv.scroll.ScrollUp(3)
 			} else if mouse.Button == tea.MouseWheelDown {
@@ -413,10 +433,7 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 	// 4. Right-click or left-click on sidebar minimap rooms (click-to-travel!).
 	if rightW > 0 && (mouse.Button == tea.MouseLeft || mouse.Button == tea.MouseRight) {
 		rightEdge := leftW + centerW
-		commsH := 0
-		if m.showComms {
-			commsH = 6
-		}
+		commsH := m.commsHeight()
 		bodyH := max(5, m.height-1-commsH-m.confirmHeight()-1-2)
 		mapH := m.effectiveMapHeight(bodyH)
 		mapX := rightEdge + 2
@@ -431,7 +448,11 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 		return m, nil
 	}
 
-	// 5. Hit-test vertical borders & horizontal map resize handle.
+	// 5. Hit-test Comms bottom border, vertical sidebar borders & horizontal map resize handle.
+	if commsH := m.commsHeight(); commsH > 0 && absInt(mouse.Y-commsH) <= 1 {
+		m.dragTarget = "comms"
+		return m, nil
+	}
 	if leftW > 0 && absInt(mouse.X-(leftW-1)) <= 1 {
 		m.dragTarget = "left"
 		return m, nil
@@ -443,10 +464,7 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 			return m, nil
 		}
 		if mouse.X > rightEdge && mouse.X < rightEdge+rightW-1 {
-			commsH := 0
-			if m.showComms {
-				commsH = 6
-			}
+			commsH := m.commsHeight()
 			bodyH := max(5, m.height-1-commsH-m.confirmHeight()-1-2)
 			mapH := m.effectiveMapHeight(bodyH)
 			dividerY := 1 + commsH + 2 + mapH
@@ -544,11 +562,11 @@ func (m *AppModel) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd
 	case "ai":
 		newAI := m.width - mouse.X
 		m.aiWidth = clampInt(newAI, minSidebar, min(maxSidebar, m.width-40))
+	case "comms":
+		maxComms := max(5, m.height/3)
+		m.commsHeightPref = clampInt(mouse.Y, 5, maxComms)
 	case "map":
-		commsH := 0
-		if m.showComms {
-			commsH = 6
-		}
+		commsH := m.commsHeight()
 		bodyH := max(5, m.height-1-commsH-m.confirmHeight()-1-2)
 		sidebarTop := 1 + commsH
 		desired := mouse.Y - (sidebarTop + 2)
@@ -596,8 +614,15 @@ func (m *AppModel) handleEngineEvent(ev engine.UIEvent) (tea.Model, tea.Cmd) {
 	case engine.UIEventComms:
 		sv := m.ensureView(ev.Session)
 		sv.comms = append(sv.comms, ev.Raw)
-		if len(sv.comms) > 500 {
-			sv.comms = sv.comms[len(sv.comms)-500:]
+		if len(sv.comms) > 1000 {
+			sv.comms = sv.comms[len(sv.comms)-1000:]
+		}
+		sv.commsScroll.Append(fixDarkBlackANSI(ev.Raw))
+		if !m.showComms || ev.Session != m.activeSession {
+			sv.unreadComms++
+		}
+		if m.isVisibleSession(ev.Session) {
+			return m, m.armFlush()
 		}
 
 	case engine.UIEventStateChange:
@@ -824,6 +849,9 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case "f4":
 		m.showComms = !m.showComms
+		if m.showComms {
+			m.ensureView(m.activeSession).unreadComms = 0
+		}
 		m.relayout()
 		m.saveLayout()
 		return m, nil
@@ -1087,6 +1115,18 @@ func (m *AppModel) effectiveMapHeight(bodyH int) int {
 	return clampInt(m.mapHeight, 3, maxH)
 }
 
+func (m *AppModel) commsHeight() int {
+	if !m.showComms {
+		return 0
+	}
+	pref := m.commsHeightPref
+	if pref < 5 {
+		pref = 7
+	}
+	maxH := max(5, m.height/3)
+	return clampInt(pref, 5, maxH)
+}
+
 func (m *AppModel) relayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
@@ -1094,10 +1134,7 @@ func (m *AppModel) relayout() {
 	leftW, rightW, aiW := m.sidebarWidths()
 	centerW := max(20, m.width-leftW-rightW-aiW)
 
-	commsH := 0
-	if m.showComms {
-		commsH = 6
-	}
+	commsH := m.commsHeight()
 	confirmH := 0
 	if len(m.pendingAI) > 0 {
 		confirmH = 1
@@ -1105,6 +1142,11 @@ func (m *AppModel) relayout() {
 	bodyH := max(5, m.height-1-commsH-confirmH-1-2)
 
 	m.input.SetWidth(max(10, m.width-6))
+
+	if sv := m.ensureView(m.activeSession); sv != nil && commsH > 0 {
+		sv.unreadComms = 0
+		sv.commsScroll.SetSize(max(10, m.width-4), max(1, commsH-3))
+	}
 
 	if m.splitMode && m.secondarySession != "" && m.secondarySession != m.activeSession {
 		pane1W := max(10, centerW/2-2)
@@ -1155,10 +1197,7 @@ func (m *AppModel) View() tea.View {
 
 	leftW, rightW, aiW := m.sidebarWidths()
 	centerW := max(20, m.width-leftW-rightW-aiW)
-	commsH := 0
-	if m.showComms {
-		commsH = 6
-	}
+	commsH := m.commsHeight()
 	confirmH := 0
 	if len(m.pendingAI) > 0 {
 		confirmH = 1
@@ -1346,7 +1385,11 @@ func (m *AppModel) renderTabBar() string {
 		curX += w + 1
 		tabs = append(tabs, rendered)
 	}
-	rightHints := m.styles.Muted.Render(" F2:L F3:R F5:AI F6:Split F8:Map F9:Setup Ctrl+X:KillAI ")
+	commsHint := "F4:Comms"
+	if actSV := m.views[m.activeSession]; actSV != nil && !m.showComms && actSV.unreadComms > 0 {
+		commsHint = m.styles.TabBadge.Render(fmt.Sprintf("F4:Comms(+%d)", actSV.unreadComms))
+	}
+	rightHints := m.styles.Muted.Render(" F2:L F3:R ") + commsHint + m.styles.Muted.Render(" F5:AI F6:Split F8:Map F9:Setup ")
 	left := strings.Join(tabs, " ")
 	leftW := lipgloss.Width(left)
 	rightW := lipgloss.Width(rightHints)
@@ -1361,18 +1404,26 @@ func (m *AppModel) renderTabBar() string {
 
 func (m *AppModel) renderCommsBar(height int) string {
 	sv := m.ensureView(m.activeSession)
-	innerH := max(1, height-2)
-	start := max(0, len(sv.comms)-innerH)
-	rawLines := sv.comms[start:]
-	fixed := make([]string, len(rawLines))
-	for i, l := range rawLines {
-		fixed[i] = fixDarkBlackANSI(l)
+	innerW := max(10, m.width-4)
+	innerH := max(1, height-3) // border(2) + header(1)
+	sv.commsScroll.SetSize(innerW, innerH)
+
+	title := fmt.Sprintf("Comms (F4) — %d msg", len(sv.comms))
+	if len(sv.comms) != 1 {
+		title += "s"
 	}
-	body := strings.Join(fixed, "\n")
-	if body == "" {
-		body = m.styles.Muted.Render("(No channel messages yet)")
+	if !sv.commsScroll.AtBottom() {
+		title += " [SCROLLED]"
 	}
-	return m.styles.CommsBox.Width(m.width).Height(height).MaxHeight(height).Render(body)
+	hdr := m.styles.SidebarTitle.Render(title) + " " + m.styles.Muted.Render("(#comms to filter, wheel to scroll, drag border to resize)")
+
+	var body string
+	if len(sv.comms) == 0 {
+		body = m.styles.Muted.Render("(No channel messages yet — tells, gossip, clan, group & market will appear here)")
+	} else {
+		body = sv.commsScroll.View()
+	}
+	return m.styles.CommsBox.Width(m.width).Height(height).MaxHeight(height).Render(hdr + "\n" + body)
 }
 
 func (m *AppModel) renderCenterOutput(width, height int) string {
