@@ -44,6 +44,7 @@ const (
 	UIEventAIPending
 	UIEventImage
 	UIEventOpenSetup
+	UIEventThemeChange
 	UIEventQuit
 )
 
@@ -66,6 +67,7 @@ type UIEvent struct {
 	StreamDone    bool
 	PendingAI     []ai.PendingAction
 	ImagePath     string
+	ThemeName     string
 }
 
 type eventSub struct {
@@ -552,6 +554,15 @@ func (m *Manager) ReloadAI() {
 // OpenSetup notifies the TUI to open the interactive F9 Settings & Session Manager modal.
 func (m *Manager) OpenSetup() {
 	m.emitUI(UIEvent{Kind: UIEventOpenSetup})
+}
+
+// SetTheme updates the configured TUI theme, saves config.toml, and emits a live UI theme change event.
+func (m *Manager) SetTheme(name string) {
+	if m.Config != nil {
+		m.Config.Global.Theme = name
+		_ = m.Config.Save()
+	}
+	m.emitUI(UIEvent{Kind: UIEventThemeChange, ThemeName: name})
 }
 
 // SaveLayout stores serialized UI layout state (sidebar widths, map height, zoom) in SQLite kv_state.
@@ -1688,6 +1699,20 @@ func (s *Session) registerBuiltinCommands() {
 			}
 			b, _ := json.MarshalIndent(v, "", "  ")
 			s.OutputClient(fmt.Sprintf("MSDP %s:\n%s", key, string(b)))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "theme",
+		Description: "List or switch TUI color theme live: #theme [mocha|macchiato|frappe|tokyo|gruvbox|nord|rose-pine|terminal]",
+		Handler: func(args string) error {
+			name := strings.ToLower(strings.TrimSpace(args))
+			if name == "" || name == "list" {
+				s.Manager.emitUI(UIEvent{Kind: UIEventThemeChange, Session: s.Name, ThemeName: ""})
+				return nil
+			}
+			s.Manager.emitUI(UIEvent{Kind: UIEventThemeChange, Session: s.Name, ThemeName: name})
 			return nil
 		},
 	})

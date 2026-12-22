@@ -49,26 +49,8 @@ type Styles struct {
 }
 
 func DefaultStyles() Styles {
-	return Styles{
-		TabBar:       lipgloss.NewStyle().Background(lipgloss.Color("#1a1b26")).Foreground(lipgloss.Color("#c0caf5")),
-		TabActive:    lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("#3b4261")).Foreground(lipgloss.Color("#ffffff")).Padding(0, 1),
-		TabInactive:  lipgloss.NewStyle().Background(lipgloss.Color("#1f2335")).Foreground(lipgloss.Color("#7aa2f7")).Padding(0, 1),
-		TabBadge:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#e0af68")),
-		PaneBorder:   lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#3b4261")),
-		PaneActive:   lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#7aa2f7")),
-		Sidebar:      lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#3b4261")).Padding(0, 1),
-		SidebarDrag:  lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#e0af68")).Padding(0, 1),
-		SidebarTitle: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#7dcfff")),
-		CommsBox:     lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#bb9af7")).Padding(0, 1),
-		StatusBar:    lipgloss.NewStyle().Background(lipgloss.Color("#1a1b26")).Foreground(lipgloss.Color("#a9b1d6")).Padding(0, 1),
-		InputBox:     lipgloss.NewStyle().Border(lipgloss.NormalBorder(), true, false, false, false).BorderForeground(lipgloss.Color("#3b4261")),
-		ModalBox:     lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("#7dcfff")).Padding(0, 1),
-		ConfirmBar:   lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("#e0af68")).Foreground(lipgloss.Color("#1a1b26")).Padding(0, 1),
-		Muted:        lipgloss.NewStyle().Foreground(lipgloss.Color("#565f89")),
-		Connected:    lipgloss.NewStyle().Foreground(lipgloss.Color("#9ece6a")),
-		Disconnected: lipgloss.NewStyle().Foreground(lipgloss.Color("#f7768e")),
-		CombatBadge:  lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#f7768e")),
-	}
+	t, _ := ResolveTheme("mocha")
+	return StylesForTheme(t)
 }
 
 type tabHitBox struct {
@@ -117,6 +99,7 @@ type persistedLayout struct {
 // AppModel is the root Bubble Tea v2 model for Abacura.
 type AppModel struct {
 	mgr    *engine.Manager
+	theme  Theme
 	styles Styles
 
 	width  int
@@ -175,9 +158,11 @@ func NewAppModel(mgr *engine.Manager) *AppModel {
 	ti.Placeholder = "Type command or #help (F9 Setup | F5 AI | F6 Split | F8 Map | Ctrl+X AI Kill | Ctrl+C Quit)"
 	ti.Focus()
 
+	initTheme, _ := ResolveTheme(mgr.Config.Global.Theme)
 	m := &AppModel{
 		mgr:              mgr,
-		styles:           DefaultStyles(),
+		theme:            initTheme,
+		styles:           StylesForTheme(initTheme),
 		width:            120,
 		height:           40,
 		activeSession:    "null",
@@ -311,6 +296,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		if m.settingsModal != nil {
 			closed, connectName, cmd := m.settingsModal.Update(msg)
+			m.applyTheme(m.mgr.Config.Global.Theme, false)
 			if closed {
 				m.settingsModal = nil
 				m.gfxProtocol = graphics.DetectProtocol(m.mgr.Config.Global.GraphicsProtocol)
@@ -675,6 +661,30 @@ func (m *AppModel) handleEngineEvent(ev engine.UIEvent) (tea.Model, tea.Cmd) {
 
 	case engine.UIEventOpenSetup:
 		m.settingsModal = NewSettingsModal(m.mgr, m.styles)
+		return m, nil
+
+	case engine.UIEventThemeChange:
+		targetSes := ev.Session
+		if targetSes == "" {
+			targetSes = m.activeSession
+		}
+		if strings.TrimSpace(ev.ThemeName) == "" {
+			if ses, ok := m.mgr.Session(targetSes); ok {
+				ses.OutputClient(FormatThemeList(m.theme.Name))
+			}
+			return m, nil
+		}
+		t, matched := ResolveTheme(ev.ThemeName)
+		if !matched {
+			if ses, ok := m.mgr.Session(targetSes); ok {
+				ses.OutputClient(fmt.Sprintf("# Unknown theme %q.\n%s", ev.ThemeName, FormatThemeList(m.theme.Name)))
+			}
+			return m, nil
+		}
+		m.applyTheme(t.Name, true)
+		if ses, ok := m.mgr.Session(targetSes); ok {
+			ses.OutputClient(fmt.Sprintf("# Theme switched to %s (%s) and saved to config.toml.", t.Name, t.Label))
+		}
 		return m, nil
 
 	case engine.UIEventPasswordMode:
@@ -1108,15 +1118,34 @@ func (m *AppModel) relayout() {
 	}
 }
 
+func (m *AppModel) applyTheme(name string, persist bool) {
+	t, _ := ResolveTheme(name)
+	if t.Name == m.theme.Name && !persist {
+		return
+	}
+	m.theme = t
+	m.styles = StylesForTheme(t)
+	if m.settingsModal != nil {
+		m.settingsModal.styles = m.styles
+	}
+	if persist && m.mgr != nil && m.mgr.Config != nil {
+		m.mgr.Config.Global.Theme = t.Name
+		_ = m.mgr.Config.Save()
+	}
+}
+
 func (m *AppModel) View() tea.View {
 	if m.width <= 0 || m.height <= 0 {
 		v := tea.NewView("Initializing Abacura...")
 		v.AltScreen = true
+		ApplyViewTheme(&v, m.theme)
 		return v
 	}
 
 	if m.settingsModal != nil {
-		return m.settingsModal.View(m.width, m.height)
+		v := m.settingsModal.View(m.width, m.height)
+		ApplyViewTheme(&v, m.theme)
+		return v
 	}
 
 	if m.showBigMap {
@@ -1175,6 +1204,7 @@ func (m *AppModel) View() tea.View {
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
 	v.WindowTitle = fmt.Sprintf("Abacura Go [%s]", m.activeSession)
+	ApplyViewTheme(&v, m.theme)
 
 	// Native Kitty/Sixel/HalfBlock image overlays via Bubble Tea v2 View.Images!
 	var viewImages []tea.Image
@@ -1276,6 +1306,7 @@ func (m *AppModel) renderBigMapModal() tea.View {
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
 	v.WindowTitle = fmt.Sprintf("Abacura Map [%s]", m.activeSession)
+	ApplyViewTheme(&v, m.theme)
 	if len(modalImages) > 0 {
 		v.Images = modalImages
 	}

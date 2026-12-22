@@ -33,9 +33,9 @@ func (w *World) RenderTileImage(startVnum string, cellW, cellH, tilePx int) *ima
 	canvasH := gridH * tilePx
 	img := image.NewRGBA(image.Rect(0, 0, canvasW, canvasH))
 
-	// Fill dark cartography canvas background + subtle grid dots.
-	bgCol := color.RGBA{R: 22, G: 22, B: 30, A: 255}
-	dotCol := color.RGBA{R: 38, G: 42, B: 58, A: 255}
+	// Fill warm Catppuccin Mocha Mantle cartography canvas background + subtle grid dots.
+	bgCol := color.RGBA{R: 24, G: 24, B: 37, A: 255}
+	dotCol := color.RGBA{R: 49, G: 50, B: 68, A: 255}
 	fillRect(img, 0, 0, canvasW, canvasH, bgCol)
 	for gy := 0; gy < gridH; gy++ {
 		for gx := 0; gx < gridW; gx++ {

@@ -111,7 +111,7 @@ func DefaultConfig() *Config {
 			RingSize:         100000,
 			ScrollbackLines:  10000,
 			GraphicsProtocol: "auto",
-			Theme:            "dark",
+			Theme:            "mocha",
 		},
 		MCP: MCPConfig{
 			Enabled:  false,

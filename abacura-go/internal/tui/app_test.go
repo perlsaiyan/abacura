@@ -356,3 +356,46 @@ func TestTileOverlayAntiScrollAndHeightClamp(t *testing.T) {
 		seen[lines[y]] = y
 	}
 }
+
+func TestThemeManagerLiveSwitchAndViewColors(t *testing.T) {
+	if th, ok := ResolveTheme("catppuccin-mocha"); !ok || th.Name != "mocha" || th.Base != "#1e1e2e" {
+		t.Fatalf("ResolveTheme(catppuccin-mocha) = (%+v, %v)", th, ok)
+	}
+	if _, ok := ResolveTheme("nonexistent-theme"); ok {
+		t.Fatalf("expected unknown theme to return ok=false")
+	}
+
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.FilePath = filepath.Join(dir, "config.toml")
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	m := NewAppModel(mgr)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	// Default theme is Catppuccin Mocha -> View carries native Mocha BackgroundColor & ForegroundColor.
+	if m.theme.Name != "mocha" {
+		t.Fatalf("expected default theme mocha, got %q", m.theme.Name)
+	}
+	v := m.View()
+	if v.BackgroundColor == nil || v.ForegroundColor == nil {
+		t.Fatalf("expected mocha theme to set View BackgroundColor & ForegroundColor")
+	}
+
+	// Live switch to gruvbox persists to config.toml and updates View colors immediately.
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventThemeChange, Session: "null", ThemeName: "gruvbox"}})
+	if m.theme.Name != "gruvbox" || mgr.Config.Global.Theme != "gruvbox" {
+		t.Fatalf("expected theme switched to gruvbox, got model=%q cfg=%q", m.theme.Name, mgr.Config.Global.Theme)
+	}
+
+	// Live switch to terminal clears forced BackgroundColor/ForegroundColor (inherits host terminal).
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventThemeChange, Session: "null", ThemeName: "terminal"}})
+	tv := m.View()
+	if tv.BackgroundColor != nil || tv.ForegroundColor != nil {
+		t.Fatalf("expected terminal theme to clear View BackgroundColor/ForegroundColor")
+	}
+}

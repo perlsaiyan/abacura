@@ -246,7 +246,9 @@ func (sm *SettingsModal) buildAIMCPFields() {
 
 func (sm *SettingsModal) buildGeneralFields() {
 	g := sm.mgr.Config.Global
+	activeTheme, _ := ResolveTheme(g.Theme)
 	sm.fields = []formField{
+		newChoiceField("theme", "Color Theme", ThemeNames(), activeTheme.Name, "TUI palette (mocha=Catppuccin Mocha, terminal=inherit)"),
 		newTextField("cmd_char", "Command Char", g.CommandChar, "#", "prefix for client commands"),
 		newChoiceField("graphics", "Graphics Mode", []string{"auto", "kitty", "sixel", "halfblock", "none"}, g.GraphicsProtocol, "terminal image protocol for maps/#image"),
 		newTextField("scrollback", "Scrollback Lines", strconv.Itoa(g.ScrollbackLines), "10000", "in-memory lines per session"),
@@ -602,6 +604,12 @@ func (sm *SettingsModal) saveAIMCPForm() {
 
 func (sm *SettingsModal) saveGeneralForm() {
 	cfg := sm.mgr.Config
+	if th := sm.fieldVal("theme"); th != "" {
+		cfg.Global.Theme = th
+		if resolved, ok := ResolveTheme(th); ok {
+			sm.styles = StylesForTheme(resolved)
+		}
+	}
 	if ch := sm.fieldVal("cmd_char"); ch != "" {
 		cfg.Global.CommandChar = ch
 	}
