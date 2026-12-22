@@ -45,10 +45,13 @@ type Host interface {
 	MSDPValue(variable string) (any, bool)
 	GetKV(key string) (string, bool, error)
 	SetKV(key, val string) error
+	GetScopedKV(scope, key string) (string, bool, error)
+	SetScopedKV(scope, key, val string) error
 	ListSessions() []string
 	SendToSession(sessionName, line string) error
 	World() *atlas.World
 	CurrentRoomContext() string
+	CharName() string
 	CharLevel() int
 }
 
@@ -763,6 +766,51 @@ func (rt *Runtime) registerAPI() {
 		val := L.CheckString(2)
 		if err := rt.host.SetKV(key, val); err != nil {
 			L.RaiseError("state.set: %v", err)
+			return 0
+		}
+		return 0
+	}))
+	charScope := func() string {
+		name := strings.ToLower(strings.TrimSpace(rt.host.CharName()))
+		if name == "" {
+			return "session:" + rt.host.SessionName()
+		}
+		return "char:" + name
+	}
+	sTbl.RawSetString("char_get", L.NewFunction(func(L *glua.LState) int {
+		key := L.CheckString(1)
+		val, ok, err := rt.host.GetScopedKV(charScope(), key)
+		if err != nil || !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		L.Push(glua.LString(val))
+		return 1
+	}))
+	sTbl.RawSetString("char_set", L.NewFunction(func(L *glua.LState) int {
+		key := L.CheckString(1)
+		val := L.CheckString(2)
+		if err := rt.host.SetScopedKV(charScope(), key, val); err != nil {
+			L.RaiseError("state.char_set: %v", err)
+			return 0
+		}
+		return 0
+	}))
+	sTbl.RawSetString("global_get", L.NewFunction(func(L *glua.LState) int {
+		key := L.CheckString(1)
+		val, ok, err := rt.host.GetScopedKV("global", key)
+		if err != nil || !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		L.Push(glua.LString(val))
+		return 1
+	}))
+	sTbl.RawSetString("global_set", L.NewFunction(func(L *glua.LState) int {
+		key := L.CheckString(1)
+		val := L.CheckString(2)
+		if err := rt.host.SetScopedKV("global", key, val); err != nil {
+			L.RaiseError("state.global_set: %v", err)
 			return 0
 		}
 		return 0

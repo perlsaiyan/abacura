@@ -61,11 +61,20 @@ func (f *fakeHost) GMCPItems(location string) []map[string]any             { ret
 func (f *fakeHost) MSDPValue(variable string) (any, bool)                  { return nil, false }
 func (f *fakeHost) ListSessions() []string                                 { return []string{"test"} }
 func (f *fakeHost) SendToSession(sessionName, line string) error           { return nil }
-func (f *fakeHost) GetKV(key string) (string, bool, error)                 { v, ok := f.kv[key]; return v, ok, nil }
-func (f *fakeHost) SetKV(key, val string) error                            { f.kv[key] = val; return nil }
-func (f *fakeHost) World() *atlas.World                                    { return f.world }
-func (f *fakeHost) CurrentRoomContext() string                             { return "100" }
-func (f *fakeHost) CharLevel() int                                         { return 50 }
+func (f *fakeHost) GetKV(key string) (string, bool, error) { v, ok := f.kv[key]; return v, ok, nil }
+func (f *fakeHost) SetKV(key, val string) error            { f.kv[key] = val; return nil }
+func (f *fakeHost) GetScopedKV(scope, key string) (string, bool, error) {
+	v, ok := f.kv[scope+":"+key]
+	return v, ok, nil
+}
+func (f *fakeHost) SetScopedKV(scope, key, val string) error {
+	f.kv[scope+":"+key] = val
+	return nil
+}
+func (f *fakeHost) World() *atlas.World        { return f.world }
+func (f *fakeHost) CurrentRoomContext() string { return "100" }
+func (f *fakeHost) CharName() string           { return "Krug" }
+func (f *fakeHost) CharLevel() int             { return 50 }
 
 func TestLuaSandboxREPLAndHotReload(t *testing.T) {
 	h := newFakeHost()
@@ -87,6 +96,14 @@ func TestLuaSandboxREPLAndHotReload(t *testing.T) {
 	res, err := rt.Eval(`2 + 40`)
 	if err != nil || res != "42" {
 		t.Fatalf("Eval(2+40) = (%q, %v), want (42, nil)", res, err)
+	}
+
+	// Verify character-scoped and global KV state helpers.
+	if _, err := rt.Eval(`state.char_set("craft", "bone"); state.global_set("acct", "bhang")`); err != nil {
+		t.Fatalf("state.char_set/global_set: %v", err)
+	}
+	if res, err := rt.Eval(`state.char_get("craft") .. ":" .. state.global_get("acct")`); err != nil || res != "bone:bhang" {
+		t.Fatalf("scoped KV = (%q, %v), want bone:bhang", res, err)
 	}
 
 	// Verify file load + hot-reload cleans up previous triggers cleanly without duplicates.

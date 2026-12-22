@@ -114,8 +114,9 @@ type Session struct {
 	maxComms   int
 	unread     int
 
-	evMu   sync.RWMutex
-	evSubs map[string][]eventSub
+	evMu         sync.RWMutex
+	evSubs       map[string][]eventSub
+	lastCharName string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -330,6 +331,9 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 			if msg.Package == "Char.Combat" || msg.Package == "Char.Status" {
 				s.Queue.Notify()
 			}
+			if msg.Package == "Char.Name" || msg.Package == "Char.Base" || msg.Package == "Char.Vitals" {
+				s.checkCharChanged()
+			}
 			s.dispatchEvent("gmcp", map[string]any{"package": msg.Package, "value": msg.Value})
 			s.dispatchEvent("gmcp."+msg.Package, msg.Value)
 			if strings.EqualFold(msg.Package, "Comm.Channel.Text") {
@@ -373,6 +377,9 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 		}
 		if strings.EqualFold(msg.Variable, "QUEUE") || strings.EqualFold(msg.Variable, "OPPONENT_NAME") || strings.EqualFold(msg.Variable, "OPPONENT_NUMBER") {
 			s.Queue.Notify()
+		}
+		if strings.EqualFold(msg.Variable, "CHARACTER_NAME") {
+			s.checkCharChanged()
 		}
 		s.dispatchEvent("msdp", map[string]any{"variable": msg.Variable, "value": msg.Value, "old": msg.OldValue})
 		s.dispatchEvent("msdp."+msg.Variable, msg.Value)
@@ -1014,8 +1021,39 @@ func (s *Session) CurrentRoomContext() string {
 	return s.Vitals().RoomVnum
 }
 
+func (s *Session) CharName() string {
+	return s.Vitals().Name
+}
+
 func (s *Session) CharLevel() int {
 	return s.Vitals().Level
+}
+
+func (s *Session) checkCharChanged() {
+	v := s.Vitals()
+	cur := strings.TrimSpace(v.Name)
+	if cur == "" {
+		return
+	}
+	s.mu.Lock()
+	prev := s.lastCharName
+	if strings.EqualFold(prev, cur) {
+		s.mu.Unlock()
+		return
+	}
+	s.lastCharName = cur
+	s.mu.Unlock()
+
+	if prev != "" {
+		// Switching characters in-session: flush stale tasks queued for the previous character!
+		s.Queue.Flush("")
+	}
+	s.dispatchEvent("char.changed", map[string]any{
+		"old":   prev,
+		"name":  cur,
+		"class": v.Class,
+		"level": v.Level,
+	})
 }
 
 // CompleteInput returns sorted tab-completion candidates for the current input line:
@@ -1255,6 +1293,20 @@ func (s *Session) SetKV(key, val string) error {
 		return nil
 	}
 	return s.Manager.Store.SetKV("session:"+s.Name, key, val)
+}
+
+func (s *Session) GetScopedKV(scope, key string) (string, bool, error) {
+	if s.Manager.Store == nil {
+		return "", false, nil
+	}
+	return s.Manager.Store.GetKV(scope, key)
+}
+
+func (s *Session) SetScopedKV(scope, key, val string) error {
+	if s.Manager.Store == nil {
+		return nil
+	}
+	return s.Manager.Store.SetKV(scope, key, val)
 }
 
 func (s *Session) SendToSession(target, line string) error {

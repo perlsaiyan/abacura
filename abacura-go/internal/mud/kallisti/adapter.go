@@ -104,18 +104,36 @@ type msdpRoomDraft struct {
 	exits      map[string]string
 }
 
+// AccountChar represents a character entry parsed from Kallisti's account switch menu.
+type AccountChar struct {
+	Number    int
+	Name      string
+	Level     int
+	Vitals    string
+	RaceClass string
+	Group     string
+}
+
 // Adapter implements mud.Adapter, mud.WorldConfigurer, mud.Initializable, and mud.PanelRenderer
 // for Legends of Kallisti — completely swappable via `mud = "kallisti"` in config.
 type Adapter struct {
-	mu           sync.RWMutex
-	state        State
-	hasGMCP      bool
-	msdpDraft    msdpRoomDraft
-	pendingFlags map[string]map[string]bool
-	wild         WildernessGrid
-	watcher      RoomWatcher
-	odometer     *Odometer
-	api          mud.SessionAPI
+	mu             sync.RWMutex
+	state          State
+	hasGMCP        bool
+	msdpDraft      msdpRoomDraft
+	pendingFlags   map[string]map[string]bool
+	wild           WildernessGrid
+	watcher        RoomWatcher
+	odometer       *Odometer
+	api            mud.SessionAPI
+	atMenu         bool
+	enteredOnce    bool
+	accountName    string
+	activeMenuChar string
+	pendingSwitch  string
+	holdAtMenu     bool
+	scanningChars  bool
+	accountChars   []AccountChar
 }
 
 func New() *Adapter {
@@ -378,6 +396,31 @@ func (a *Adapter) RegisterLua(L *glua.LState) {
 		L.Push(tbl)
 		return 1
 	}))
+	charTbl.RawSetString("at_menu", L.NewFunction(func(L *glua.LState) int {
+		a.mu.RLock()
+		v := a.atMenu
+		a.mu.RUnlock()
+		L.Push(glua.LBool(v))
+		return 1
+	}))
+	charTbl.RawSetString("account_chars", L.NewFunction(func(L *glua.LState) int {
+		a.mu.RLock()
+		chars := append([]AccountChar(nil), a.accountChars...)
+		a.mu.RUnlock()
+		tbl := L.NewTable()
+		for i, c := range chars {
+			row := L.NewTable()
+			row.RawSetString("number", glua.LNumber(c.Number))
+			row.RawSetString("name", glua.LString(c.Name))
+			row.RawSetString("level", glua.LNumber(c.Level))
+			row.RawSetString("vitals", glua.LString(c.Vitals))
+			row.RawSetString("race_class", glua.LString(c.RaceClass))
+			row.RawSetString("group", glua.LString(c.Group))
+			tbl.RawSetInt(i+1, row)
+		}
+		L.Push(tbl)
+		return 1
+	}))
 	L.SetGlobal("char", charTbl)
 
 	odoTbl := L.NewTable()
@@ -455,12 +498,41 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 	a.mu.Unlock()
 
 	inGame := func() bool {
-		st := a.Snapshot()
-		return st.RoomVnum != "" && st.HPMax > 0
+		a.mu.RLock()
+		menu := a.atMenu
+		st := a.state
+		a.mu.RUnlock()
+		return !menu && st.RoomVnum != "" && st.HPMax > 0
 	}
 
-	// Auto-login triggers (guarded by !inGame() so they never fire on in-game text;
-	// passwords are sent silently via SendSecret and never echoed or logged).
+	resetToMenu := func() {
+		a.mu.Lock()
+		a.atMenu = true
+		a.state.RoomVnum = ""
+		a.state.RoomName = ""
+		a.state.AreaName = ""
+		a.state.RoomExits = make(map[string]string)
+		a.state.Affects = make(map[string]string)
+		a.state.Group = nil
+		a.state.MountName = ""
+		a.state.MountHP = 0
+		a.state.MountHPMax = 0
+		a.state.MountSP = 0
+		a.state.MountSPMax = 0
+		a.state.Opponent = ""
+		a.state.OpponentNum = 0
+		a.state.OpponentHP = 0
+		a.state.WornItems = nil
+		a.state.Wield = ""
+		a.state.Hold = ""
+		a.state.Shield = ""
+		a.state.Quick = ""
+		a.state.MudQueue = 0
+		a.mu.Unlock()
+	}
+
+	// Auto-login & account-menu character switcher triggers (guarded by !inGame() so they never
+	// fire on in-game text; passwords are sent silently via SendSecret and never echoed or logged).
 	_, _ = api.AddTrigger(&automation.Trigger{
 		Name:    "kallisti_autologin_account",
 		Source:  "kallisti",
@@ -494,11 +566,167 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 		},
 	})
 	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_menu_account_header",
+		Source:  "kallisti",
+		Pattern: `^\s*Account:\s+(\S+)`,
+		Callback: func(_ *automation.LineContext, m []string) {
+			resetToMenu()
+			a.mu.Lock()
+			if len(m) > 1 {
+				a.accountName = strings.TrimSpace(m[1])
+			}
+			a.mu.Unlock()
+		},
+	})
+	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_menu_active_char",
+		Source:  "kallisti",
+		Pattern: `^\s*Active Character:\s+(\S+)`,
+		Callback: func(_ *automation.LineContext, m []string) {
+			a.mu.Lock()
+			a.atMenu = true
+			if len(m) > 1 {
+				a.activeMenuChar = strings.TrimSpace(m[1])
+			}
+			a.mu.Unlock()
+		},
+	})
+	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_menu_char_row",
+		Source:  "kallisti",
+		Pattern: `^\s*(\d+)\)\s+(\S+)\s+Level\s+(\d+)\s+\(([^)]+)\)\s+(.+?)(?:\s+\{([^}]+)\})?\s*$`,
+		Callback: func(_ *automation.LineContext, m []string) {
+			if inGame() || len(m) < 6 {
+				return
+			}
+			num, _ := strconv.Atoi(m[1])
+			lvl, _ := strconv.Atoi(m[3])
+			entry := AccountChar{
+				Number:    num,
+				Name:      strings.TrimSpace(m[2]),
+				Level:     lvl,
+				Vitals:    strings.TrimSpace(m[4]),
+				RaceClass: strings.TrimSpace(m[5]),
+			}
+			if len(m) > 6 {
+				entry.Group = strings.TrimSpace(m[6])
+			}
+			a.mu.Lock()
+			replaced := false
+			for i, existing := range a.accountChars {
+				if strings.EqualFold(existing.Name, entry.Name) {
+					a.accountChars[i] = entry
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				a.accountChars = append(a.accountChars, entry)
+			}
+			a.mu.Unlock()
+		},
+	})
+	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_menu_char_pager",
+		Source:  "kallisti",
+		Pattern: `\(PAGES LEFT:\s*(\d+)\):`,
+		Callback: func(_ *automation.LineContext, _ []string) {
+			a.mu.RLock()
+			scanning := a.scanningChars
+			a.mu.RUnlock()
+			if scanning {
+				api.SendRawCommand("")
+			}
+		},
+	})
+	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_menu_char_end",
+		Source:  "kallisti",
+		Pattern: `^Enter character name or number to activate`,
+		Callback: func(_ *automation.LineContext, _ []string) {
+			a.mu.Lock()
+			scanning := a.scanningChars
+			a.scanningChars = false
+			cnt := len(a.accountChars)
+			pending := a.pendingSwitch
+			a.mu.Unlock()
+			if scanning {
+				api.OutputClient(fmt.Sprintf("# [switch] Cached %d account character(s). Run `#switch list` to view.", cnt))
+				if pending != "" {
+					api.SendRawCommand(pending)
+				} else {
+					api.SendRawCommand("")
+				}
+			}
+		},
+	})
+	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_menu_select_option",
+		Source:  "kallisti",
+		Pattern: `^Select an option:`,
+		Callback: func(_ *automation.LineContext, _ []string) {
+			if inGame() {
+				return
+			}
+			a.mu.Lock()
+			a.atMenu = true
+			pending := a.pendingSwitch
+			active := a.activeMenuChar
+			hold := a.holdAtMenu
+			enteredOnce := a.enteredOnce
+			a.mu.Unlock()
+
+			if pending != "" {
+				if strings.EqualFold(active, pending) {
+					a.mu.Lock()
+					a.pendingSwitch = ""
+					a.mu.Unlock()
+					api.OutputClient(fmt.Sprintf("# [switch] Entering realm as %s...", active))
+					api.SendRawCommand("1")
+				} else {
+					api.OutputClient(fmt.Sprintf("# [switch] Switching active character to %s (`3 %s`)...", pending, pending))
+					api.SendRawCommand("3 " + pending)
+				}
+				return
+			}
+			if hold {
+				return
+			}
+			// Initial login auto-enter (only before entering game for the first time)
+			if !enteredOnce {
+				sc := api.SessionConfig()
+				if sc.CharacterName != "" {
+					if active == "" || strings.EqualFold(active, sc.CharacterName) {
+						api.SendRawCommand("1")
+					} else {
+						api.SendRawCommand("3 " + sc.CharacterName)
+					}
+				}
+			}
+		},
+	})
+	_, _ = api.AddTrigger(&automation.Trigger{
 		Name:    "kallisti_autologin_character",
 		Source:  "kallisti",
 		Pattern: `^(?:Please enter the name of the character|Which character|Enter your choice)`,
 		Callback: func(_ *automation.LineContext, _ []string) {
 			if inGame() {
+				return
+			}
+			a.mu.Lock()
+			pending := a.pendingSwitch
+			hold := a.holdAtMenu
+			enteredOnce := a.enteredOnce
+			a.mu.Unlock()
+
+			if pending != "" {
+				a.mu.Lock()
+				a.pendingSwitch = ""
+				a.mu.Unlock()
+				api.SendRawCommand(pending)
+				return
+			}
+			if hold || enteredOnce {
 				return
 			}
 			sc := api.SessionConfig()
@@ -519,6 +747,117 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 			if sc.AccountName != "" || sc.CharacterName != "" {
 				api.SendSecret("")
 			}
+		},
+	})
+
+	// #switch — fast in-session Kallisti character switcher (`3 <name>` + `1` at account menu)
+	api.RegisterCommand(&automation.Command{
+		Name:        "switch",
+		Description: "Switch Kallisti character in-session: #switch [<name>|menu|list|scan|cancel]",
+		Source:      "kallisti",
+		Handler: func(args string) error {
+			trimmed := strings.TrimSpace(args)
+			lower := strings.ToLower(trimmed)
+
+			if lower == "" || lower == "list" {
+				a.mu.RLock()
+				chars := append([]AccountChar(nil), a.accountChars...)
+				acct := a.accountName
+				active := a.state.Name
+				if active == "" {
+					active = a.activeMenuChar
+				}
+				a.mu.RUnlock()
+				if len(chars) == 0 {
+					api.OutputClient(fmt.Sprintf("# [switch] Active: %s (Account: %s). No character roster cached yet — use `#switch <name>` directly or `#switch scan` at the account menu.", active, acct))
+					return nil
+				}
+				var b strings.Builder
+				fmt.Fprintf(&b, "# [switch] Account %s (%d characters, active: %s):\n", acct, len(chars), active)
+				for _, c := range chars {
+					marker := " "
+					if strings.EqualFold(c.Name, active) {
+						marker = "*"
+					}
+					grp := ""
+					if c.Group != "" {
+						grp = " {" + c.Group + "}"
+					}
+					fmt.Fprintf(&b, " %s %2d) %-16s L%-3d %-26s%s\n", marker, c.Number, c.Name, c.Level, c.RaceClass, grp)
+				}
+				b.WriteString("  Use `#switch <name>` to rent & switch characters.")
+				api.OutputClient(b.String())
+				return nil
+			}
+
+			if lower == "cancel" {
+				a.mu.Lock()
+				a.pendingSwitch = ""
+				a.holdAtMenu = false
+				a.scanningChars = false
+				a.mu.Unlock()
+				api.OutputClient("# [switch] Cancelled pending character switch.")
+				return nil
+			}
+
+			if lower == "scan" {
+				a.mu.Lock()
+				menu := a.atMenu
+				if menu {
+					a.scanningChars = true
+					a.accountChars = nil
+				}
+				a.mu.Unlock()
+				if !menu {
+					api.OutputClient("# [switch] Go to the account menu first (`#switch menu`), then run `#switch scan`.")
+					return nil
+				}
+				api.OutputClient("# [switch] Scanning all account character pages...")
+				api.SendRawCommand("3")
+				return nil
+			}
+
+			if lower == "menu" {
+				a.mu.Lock()
+				a.pendingSwitch = ""
+				a.holdAtMenu = true
+				menu := a.atMenu
+				a.mu.Unlock()
+				if menu {
+					api.OutputClient("# [switch] Already at account menu (auto-login paused).")
+					return nil
+				}
+				api.OutputClient("# [switch] Renting to account menu...")
+				api.SendRawCommand("rent")
+				return nil
+			}
+
+			// Target character name
+			target := strings.Fields(trimmed)[0]
+			a.mu.Lock()
+			menu := a.atMenu
+			active := a.activeMenuChar
+			a.pendingSwitch = target
+			a.holdAtMenu = false
+			a.mu.Unlock()
+
+			if menu {
+				if strings.EqualFold(active, target) {
+					a.mu.Lock()
+					a.pendingSwitch = ""
+					a.mu.Unlock()
+					api.OutputClient(fmt.Sprintf("# [switch] Entering realm as %s...", active))
+					api.SendRawCommand("1")
+				} else {
+					api.OutputClient(fmt.Sprintf("# [switch] Switching to %s (`3 %s`)...", target, target))
+					api.SendRawCommand("3 " + target)
+				}
+				return nil
+			}
+
+			api.OutputClient(fmt.Sprintf("# [switch] Target set to %s — sending `rent` (will run `3 %s` + `1` at menu)...", target, target))
+			api.SendRawCommand("rent")
+			return nil
 		},
 	})
 
@@ -988,6 +1327,8 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 	case "Room.Info":
 		if isMap {
 			a.hasGMCP = true
+			a.atMenu = false
+			a.enteredOnce = true
 			a.msdpDraft = msdpRoomDraft{}
 			if s, ok := strField(m, "vnum"); ok {
 				a.state.RoomVnum = s
@@ -1161,6 +1502,8 @@ func (a *Adapter) OnMSDP(variable string, value any) {
 	case "QUEUE":
 		a.state.MudQueue = atoi()
 	case "ROOM_VNUM":
+		a.atMenu = false
+		a.enteredOnce = true
 		if a.hasGMCP {
 			return
 		}

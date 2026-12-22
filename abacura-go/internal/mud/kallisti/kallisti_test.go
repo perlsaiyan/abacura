@@ -12,6 +12,7 @@ type testSessionAPI struct {
 	w        *atlas.World
 	cfg      config.SessionConfig
 	triggers *automation.TriggerManager
+	cmds     []*automation.Command
 	sent     []string
 	secrets  []string
 }
@@ -25,7 +26,7 @@ func (t *testSessionAPI) SendRawCommand(cmd string)                             
 func (t *testSessionAPI) SendSecret(sec string)                                  { t.secrets = append(t.secrets, sec) }
 func (t *testSessionAPI) EnqueueTask(automation.Task) uint64                     { return 0 }
 func (t *testSessionAPI) FlushQueue(string) int                                  { return 0 }
-func (t *testSessionAPI) RegisterCommand(*automation.Command)                    {}
+func (t *testSessionAPI) RegisterCommand(c *automation.Command)                  { t.cmds = append(t.cmds, c) }
 func (t *testSessionAPI) AddTrigger(tr *automation.Trigger) (string, error) {
 	if t.triggers != nil {
 		return t.triggers.Add(tr)
@@ -281,5 +282,69 @@ func TestGMCPCombatClearAndWornWeaponSync(t *testing.T) {
 	st := a.Snapshot()
 	if st.Wield != "a heavy flaming broadsword" || st.Hold != "the spine of a stingray" || st.Quick != "the Fulgent Harvest" {
 		t.Fatalf("expected worn slots synced from GMCP items, got wield=%q hold=%q quick=%q", st.Wield, st.Hold, st.Quick)
+	}
+}
+
+func TestAccountMenuSwitchCommandAndRosterParsing(t *testing.T) {
+	tm := automation.NewTriggerManager()
+	api := &testSessionAPI{
+		w:        atlas.NewWorld("kallisti", nil),
+		triggers: tm,
+		cfg: config.SessionConfig{
+			AccountName:   "bhang",
+			CharacterName: "pif",
+		},
+	}
+	a := New()
+	a.InitSession(api)
+
+	// Simulate being in-game as Pif.
+	a.OnGMCP("Char.Name", nil, map[string]any{"name": "Pif"})
+	a.OnGMCP("Char.Vitals", nil, map[string]any{"hp": 9000, "maxhp": 9600})
+	a.OnGMCP("Room.Info", nil, map[string]any{"num": "60274", "name": "The Overlook", "area": "Mortal Residences"})
+
+	// Invoke #switch krug while in-game.
+	var swCmd *automation.Command
+	for _, c := range api.cmds {
+		if c.Name == "switch" {
+			swCmd = c
+			break
+		}
+	}
+	if swCmd == nil {
+		t.Fatalf("expected #switch command registered")
+	}
+	if err := swCmd.Handler("krug"); err != nil {
+		t.Fatalf("#switch krug error: %v", err)
+	}
+	if len(api.sent) != 1 || api.sent[0] != "rent" {
+		t.Fatalf("expected rent sent first, got %v", api.sent)
+	}
+
+	// Server drops back to account menu with Pif active.
+	tm.Process(&automation.LineContext{Stripped: "     Account: Bhang"})
+	tm.Process(&automation.LineContext{Stripped: "     Active Character: Pif [ Level 102 Eldar Druid ]"})
+	tm.Process(&automation.LineContext{Stripped: "Select an option: "})
+
+	if len(api.sent) != 2 || api.sent[1] != "3 krug" {
+		t.Fatalf("expected `3 krug` sent at menu, got %v", api.sent)
+	}
+
+	// Server updates menu with Krug active -> adapter should send `1` to enter realm!
+	tm.Process(&automation.LineContext{Stripped: "     Account: Bhang"})
+	tm.Process(&automation.LineContext{Stripped: "     Active Character: Krug [ Level 99 Giant Dreadlord ]"})
+	tm.Process(&automation.LineContext{Stripped: "Select an option: "})
+
+	if len(api.sent) != 3 || api.sent[2] != "1" {
+		t.Fatalf("expected `1` sent once Krug is active, got %v", api.sent)
+	}
+
+	// Verify character roster row parsing.
+	tm.Process(&automation.LineContext{Stripped: "51) Krug             Level 99 (6539h 3255m 3324s) Giant Dreadlord {Zeef 13}"})
+	a.mu.RLock()
+	got := append([]AccountChar(nil), a.accountChars...)
+	a.mu.RUnlock()
+	if len(got) != 1 || got[0].Name != "Krug" || got[0].Level != 99 || got[0].Group != "Zeef 13" {
+		t.Fatalf("unexpected parsed AccountChar: %+v", got)
 	}
 }
