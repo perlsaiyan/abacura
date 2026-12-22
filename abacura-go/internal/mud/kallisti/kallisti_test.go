@@ -260,16 +260,17 @@ func TestGMCPCombatClearAndWornWeaponSync(t *testing.T) {
 	a.OnGMCP("Char.Combat", nil, map[string]any{
 		"fighting": true,
 		"opponent": "a battering ram",
+		"level":    94,
 		"number":   2,
 		"health":   75,
 	})
-	if st := a.Snapshot(); st.Opponent != "a battering ram" || st.OpponentNum != 2 {
+	if st := a.Snapshot(); st.Opponent != "a battering ram" || st.OpponentLevel != 94 || st.OpponentNum != 2 {
 		t.Fatalf("expected active combat state, got %+v", st)
 	}
 
 	// End of combat sends {"fighting":false} with no opponent/number keys.
 	a.OnGMCP("Char.Combat", nil, map[string]any{"fighting": false})
-	if st := a.Snapshot(); st.Opponent != "" || st.OpponentNum != 0 || st.OpponentHP != 0 {
+	if st := a.Snapshot(); st.Opponent != "" || st.OpponentLevel != 0 || st.OpponentNum != 0 || st.OpponentHP != 0 {
 		t.Fatalf("expected combat state cleared on fighting=false, got %+v", st)
 	}
 

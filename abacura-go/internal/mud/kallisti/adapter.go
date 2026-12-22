@@ -74,6 +74,7 @@ type State struct {
 	MountSP         int
 	MountSPMax      int
 	Opponent        string
+	OpponentLevel   int
 	OpponentNum     int
 	OpponentHP      int
 	OpponentHPMax   int
@@ -342,6 +343,19 @@ func (a *Adapter) RegisterLua(L *glua.LState) {
 		L.Push(glua.LNumber(a.Snapshot().OpponentNum))
 		return 1
 	}))
+	charTbl.RawSetString("opponent_level", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LNumber(a.Snapshot().OpponentLevel))
+		return 1
+	}))
+	charTbl.RawSetString("opponent_pct", L.NewFunction(func(L *glua.LState) int {
+		st := a.Snapshot()
+		if st.OpponentHPMax > 0 {
+			L.Push(glua.LNumber((st.OpponentHP * 100) / st.OpponentHPMax))
+		} else {
+			L.Push(glua.LNumber(st.OpponentHP))
+		}
+		return 1
+	}))
 	charTbl.RawSetString("hp", L.NewFunction(func(L *glua.LState) int { L.Push(glua.LNumber(a.Snapshot().HP)); return 1 }))
 	charTbl.RawSetString("hp_max", L.NewFunction(func(L *glua.LState) int { L.Push(glua.LNumber(a.Snapshot().HPMax)); return 1 }))
 	charTbl.RawSetString("mp", L.NewFunction(func(L *glua.LState) int { L.Push(glua.LNumber(a.Snapshot().MP)); return 1 }))
@@ -529,6 +543,7 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 		a.state.MountSP = 0
 		a.state.MountSPMax = 0
 		a.state.Opponent = ""
+		a.state.OpponentLevel = 0
 		a.state.OpponentNum = 0
 		a.state.OpponentHP = 0
 		a.state.WornItems = nil
@@ -1176,6 +1191,7 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 					a.state.GroupLevel = 0
 					a.state.Affects = make(map[string]string)
 					a.state.Opponent = ""
+					a.state.OpponentLevel = 0
 					a.state.OpponentNum = 0
 				}
 				a.state.Name = s
@@ -1313,6 +1329,7 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 		if isMap {
 			if fighting, ok := m["fighting"].(bool); ok && !fighting {
 				a.state.Opponent = ""
+				a.state.OpponentLevel = 0
 				a.state.OpponentNum = 0
 				a.state.OpponentHP = 0
 				a.state.OpponentHPMax = 0
@@ -1321,6 +1338,11 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			} else {
 				if s, ok := strField(m, "opponent"); ok {
 					a.state.Opponent = s
+				}
+				if n, ok := intField(m, "level"); ok {
+					a.state.OpponentLevel = n
+				} else if n, ok := intField(m, "opponent_level"); ok {
+					a.state.OpponentLevel = n
 				}
 				if n, ok := intField(m, "number"); ok {
 					a.state.OpponentNum = n
@@ -1589,6 +1611,8 @@ func (a *Adapter) OnMSDP(variable string, value any) {
 		a.state.MountSPMax = atoi()
 	case "OPPONENT_NAME":
 		a.state.Opponent = s
+	case "OPPONENT_LEVEL":
+		a.state.OpponentLevel = atoi()
 	case "OPPONENT_NUMBER":
 		a.state.OpponentNum = atoi()
 	case "OPPONENT_HEALTH":
@@ -1963,7 +1987,11 @@ func (a *Adapter) RenderRightPanel(width int) string {
 		fmt.Fprintf(&b, "%s %s\n", keyStyle.Render("Wld:"), trimLen(st.Wield, max(6, width-6)))
 	}
 	if st.Opponent != "" {
-		b.WriteString(warnStyle.Render("⚔ "+trimLen(st.Opponent, max(6, width-3))) + "\n")
+		oppLabel := st.Opponent
+		if st.OpponentLevel > 0 {
+			oppLabel = fmt.Sprintf("[L%d] %s", st.OpponentLevel, st.Opponent)
+		}
+		b.WriteString(warnStyle.Render("⚔ "+trimLen(oppLabel, max(6, width-3))) + "\n")
 		b.WriteString(pctGauge("OH", st.OpponentHP, max(1, st.OpponentHPMax), width-2, "#f7768e") + "\n")
 	}
 
