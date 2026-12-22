@@ -363,6 +363,44 @@ func (w *World) UpsertRoom(r Room) {
 	w.enqueueSave(cloneRoom(&cp))
 }
 
+// UpsertTerrainStubs bulk-inserts unseen rooms (e.g., from a 25x29 Wilderness ASCII radar)
+// under a single lock so the TUI map pane renders surrounding terrain immediately without
+// overwriting already-visited rooms or flooding the SQLite writer.
+func (w *World) UpsertTerrainStubs(stubs []Room) int {
+	if len(stubs) == 0 {
+		return 0
+	}
+	w.mu.Lock()
+	added := 0
+	for _, r := range stubs {
+		if r.Vnum == "" || r.Vnum == "?" {
+			continue
+		}
+		if existing, ok := w.rooms[r.Vnum]; ok {
+			// Only fill missing terrain on unvisited stubs; never clobber visited rooms.
+			if existing.Terrain == "" && r.Terrain != "" {
+				existing.Terrain = r.Terrain
+				added++
+			}
+			continue
+		}
+		if r.MUD == "" {
+			r.MUD = w.mudName
+		}
+		if r.Exits == nil {
+			r.Exits = make(map[string]Exit)
+		}
+		cp := *cloneRoom(&r)
+		w.rooms[r.Vnum] = &cp
+		added++
+	}
+	if added > 0 {
+		w.version++
+	}
+	w.mu.Unlock()
+	return added
+}
+
 // DeleteRoom removes a room from memory and SQLite.
 func (w *World) DeleteRoom(vnum string) {
 	w.mu.Lock()
@@ -458,6 +496,9 @@ func (w *World) ResolveDestination(target string) (string, bool) {
 	defer w.mu.RUnlock()
 
 	if _, ok := w.rooms[t]; ok {
+		return t, true
+	}
+	if w.dynamicExits != nil && len(w.dynamicExits(t)) > 0 {
 		return t, true
 	}
 	lt := strings.ToLower(t)

@@ -65,6 +65,9 @@ type Runtime struct {
 	loadedFiles   map[string]time.Time
 	watcher       *fsnotify.Watcher
 	watchStop     chan struct{}
+	inputCh       chan string
+	inputStop     chan struct{}
+	inputClosed   bool
 }
 
 // NewRuntime creates a sandboxed Lua runtime (no os/io/package escape) bound to host.
@@ -93,9 +96,25 @@ func NewRuntime(host Host) *Runtime {
 		host:        host,
 		callTimeout: 2 * time.Second,
 		loadedFiles: make(map[string]time.Time),
+		inputCh:     make(chan string, 64),
+		inputStop:   make(chan struct{}),
 	}
+	go rt.inputLoop()
 	rt.registerAPI()
 	return rt
+}
+
+func (rt *Runtime) inputLoop() {
+	for {
+		select {
+		case <-rt.inputStop:
+			return
+		case line := <-rt.inputCh:
+			if rt.host != nil {
+				rt.host.HandleInput(line)
+			}
+		}
+	}
 }
 
 // openSafeBase opens Lua base functions while stripping dangerous file/bytecode loaders.
@@ -116,9 +135,13 @@ func (rt *Runtime) Extend(fn func(L *glua.LState)) {
 	}
 }
 
-// Close shuts down the watcher and closes the Lua VM.
+// Close shuts down the watcher, async input dispatcher, and closes the Lua VM.
 func (rt *Runtime) Close() {
 	rt.mu.Lock()
+	if !rt.inputClosed && rt.inputStop != nil {
+		rt.inputClosed = true
+		close(rt.inputStop)
+	}
 	if rt.watchStop != nil {
 		close(rt.watchStop)
 		rt.watchStop = nil
@@ -430,7 +453,15 @@ func (rt *Runtime) registerAPI() {
 
 	L.SetGlobal("input", L.NewFunction(func(L *glua.LState) int {
 		line := L.CheckString(1)
-		rt.host.HandleInput(line)
+		// Dispatch asynchronously in FIFO order so re-entrant #commands from inside
+		// a Lua callback never deadlock rt.mu!
+		if !rt.inputClosed {
+			select {
+			case rt.inputCh <- line:
+			default:
+				go rt.host.HandleInput(line)
+			}
+		}
 		return 0
 	}))
 

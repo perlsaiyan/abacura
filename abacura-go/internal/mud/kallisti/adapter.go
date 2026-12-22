@@ -124,6 +124,7 @@ type Adapter struct {
 	pendingFlags   map[string]map[string]bool
 	wild           WildernessGrid
 	vmap           *VirtualMapper
+	wmap           *WildernessRadarParser
 	watcher        RoomWatcher
 	odometer       *Odometer
 	api            mud.SessionAPI
@@ -146,6 +147,7 @@ func New() *Adapter {
 		},
 		pendingFlags: make(map[string]map[string]bool),
 		vmap:         newVirtualMapper(),
+		wmap:         newWildernessRadarParser(),
 		odometer:     NewOdometer(),
 	}
 }
@@ -534,6 +536,7 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 		a.state.Quick = ""
 		a.state.MudQueue = 0
 		a.vmap.Reset()
+		a.wmap.Reset()
 		a.mu.Unlock()
 	}
 
@@ -1402,6 +1405,7 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			} else {
 				a.state.RoomVnum = rawVnum
 				a.vmap.OnRealRoom(rawVnum)
+				a.wmap.OnRoomChange(rawVnum)
 				a.upsertRoomFromStateLocked()
 			}
 		}
@@ -1638,6 +1642,9 @@ func (a *Adapter) OnLine(raw, stripped string) {
 			a.state.AreaName = varea
 		}
 		a.applyPendingFlagsToRoomLocked(w, vnum)
+	}
+	if a.wild.IsWildernessVnum(a.state.RoomVnum) {
+		a.wmap.OnLine(w, a.state.RoomVnum, stripped)
 	}
 	area := a.state.AreaName
 	a.watcher.OnLine(raw, stripped, area)

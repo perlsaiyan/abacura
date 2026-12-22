@@ -131,7 +131,9 @@ func (w *World) FindNearest(startVnum string, goalVnums map[string]struct{}, max
 	defer w.mu.RUnlock()
 
 	if _, ok := w.rooms[startVnum]; !ok {
-		return nil
+		if w.dynamicExits == nil || len(w.dynamicExits(startVnum)) == 0 {
+			return nil
+		}
 	}
 
 	var singleGoal string
@@ -169,7 +171,7 @@ func (w *World) FindNearest(startVnum string, goalVnums map[string]struct{}, max
 		}
 
 		curRoom := w.rooms[cur.vnum]
-		if curRoom == nil {
+		if curRoom == nil && (w.dynamicExits == nil || len(w.dynamicExits(cur.vnum)) == 0) {
 			continue
 		}
 		if cur.vnum != startVnum {
@@ -181,15 +183,17 @@ func (w *World) FindNearest(startVnum string, goalVnums map[string]struct{}, max
 					continue
 				}
 			}
-			if !opts.AllowDeathtrap && curRoom.Deathtrap {
-				continue
-			}
-			if ts, ok := w.terrains[curRoom.Terrain]; ok && ts.Impassable {
-				continue
+			if curRoom != nil {
+				if !opts.AllowDeathtrap && curRoom.Deathtrap {
+					continue
+				}
+				if ts, ok := w.terrains[curRoom.Terrain]; ok && ts.Impassable {
+					continue
+				}
 			}
 		}
 
-		visitExit := func(ex Exit) {
+		visitExit := func(ex Exit, allowVirtual bool) {
 			if ex.ToVnum == "" {
 				return
 			}
@@ -208,13 +212,19 @@ func (w *World) FindNearest(startVnum string, goalVnums map[string]struct{}, max
 				}
 			}
 			toRoom := w.rooms[ex.ToVnum]
-			if toRoom == nil {
+			if toRoom == nil && !allowVirtual {
 				return
 			}
 
 			stepCost := ex.Weight
 			if stepCost <= 0 {
-				stepCost = w.terrainWeightLocked(toRoom.Terrain)
+				if toRoom != nil {
+					stepCost = w.terrainWeightLocked(toRoom.Terrain)
+				} else {
+					// Slight penalty over mapped Field (3.0) so pathfinder prefers known Field tiles
+					// while still seamlessly routing across unvisited Wilderness tiles!
+					stepCost = 4.0
+				}
 			}
 			newCost := cur.gCost + stepCost
 			if prev, seen := bestCost[ex.ToVnum]; !seen || newCost < prev {
@@ -236,19 +246,25 @@ func (w *World) FindNearest(startVnum string, goalVnums map[string]struct{}, max
 			}
 		}
 
-		for _, ex := range curRoom.Exits {
-			visitExit(ex)
+		if curRoom != nil {
+			for _, ex := range curRoom.Exits {
+				visitExit(ex, false)
+			}
 		}
 		if w.dynamicExits != nil {
 			for dir, ex := range w.dynamicExits(cur.vnum) {
-				if _, exists := curRoom.Exits[dir]; !exists {
-					visitExit(ex)
+				if curRoom == nil {
+					visitExit(ex, true)
+				} else if existing, exists := curRoom.Exits[dir]; !exists || existing.ToVnum == "" {
+					visitExit(ex, true)
 				}
 			}
 		}
-		for _, se := range opts.SpecialExits {
-			if se.Check == nil || se.Check(*curRoom) {
-				visitExit(se.Exit)
+		if curRoom != nil {
+			for _, se := range opts.SpecialExits {
+				if se.Check == nil || se.Check(*curRoom) {
+					visitExit(se.Exit, false)
+				}
 			}
 		}
 	}
@@ -289,6 +305,8 @@ func reconstructPath(dest *Room, startVnum, goalVnum string, cameFrom map[string
 	var destCopy Room
 	if dest != nil {
 		destCopy = *dest
+	} else {
+		destCopy = Room{Vnum: goalVnum}
 	}
 	return &TravelPath{
 		Destination:  destCopy,

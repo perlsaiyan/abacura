@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 )
 
 type fakeHost struct {
+	mu       sync.Mutex
 	triggers *automation.TriggerManager
 	aliases  *automation.AliasManager
 	commands *automation.CommandRegistry
@@ -20,6 +22,7 @@ type fakeHost struct {
 	sent     []string
 	outputs  []string
 	kv       map[string]string
+	onInput  func(line string)
 }
 
 func newFakeHost() *fakeHost {
@@ -38,8 +41,20 @@ func newFakeHost() *fakeHost {
 
 func (f *fakeHost) SessionName() string                                    { return "test" }
 func (f *fakeHost) IsConnected() bool                                      { return true }
-func (f *fakeHost) SendRawCommand(cmd string)                              { f.sent = append(f.sent, cmd) }
-func (f *fakeHost) HandleInput(line string)                                { f.sent = append(f.sent, "in:"+line) }
+func (f *fakeHost) SendRawCommand(cmd string) {
+	f.mu.Lock()
+	f.sent = append(f.sent, cmd)
+	f.mu.Unlock()
+}
+func (f *fakeHost) HandleInput(line string) {
+	f.mu.Lock()
+	cb := f.onInput
+	f.sent = append(f.sent, "in:"+line)
+	f.mu.Unlock()
+	if cb != nil {
+		cb(line)
+	}
+}
 func (f *fakeHost) OutputClient(text string)                               { f.outputs = append(f.outputs, text) }
 func (f *fakeHost) AddTrigger(t *automation.Trigger) (string, error)       { return f.triggers.Add(t) }
 func (f *fakeHost) RemoveTriggersBySource(source string) int               { return f.triggers.RemoveBySource(source) }
@@ -152,4 +167,60 @@ func TestLuaSandboxREPLAndHotReload(t *testing.T) {
 	if res, err := rt.Eval(`unix_time() > 1700000000`); err != nil || res != "true" {
 		t.Fatalf("unix_time() > 1700000000 = (%q, %v), want ('true', nil)", res, err)
 	}
+}
+
+func TestInputReentrantNoDeadlock(t *testing.T) {
+	h := newFakeHost()
+	defer h.world.Close()
+
+	rt := NewRuntime(h)
+	defer rt.Close()
+
+	done := make(chan struct{})
+	h.onInput = func(line string) {
+		if strings.HasPrefix(line, "#") {
+			_, _ = h.commands.Execute(line[1:])
+		}
+	}
+
+	if _, err := rt.Eval(`
+		on_command("cmd_a", function()
+			input("#cmd_b hello")
+		end)
+		on_command("cmd_b", function(arg)
+			send("got:" .. arg)
+		end)
+	`); err != nil {
+		t.Fatalf("eval: %v", err)
+	}
+
+	go func() {
+		_, _ = h.commands.Execute("cmd_a")
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlock detected when Lua command called input() re-entrantly!")
+	}
+
+	// Wait briefly for async FIFO inputLoop to dispatch cmd_b
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		found := false
+		for _, s := range h.sent {
+			if s == "got:hello" {
+				found = true
+				break
+			}
+		}
+		h.mu.Unlock()
+		if found {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected re-entrant cmd_b to execute and send 'got:hello', sent=%v", h.sent)
 }
