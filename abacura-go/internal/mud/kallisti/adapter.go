@@ -661,6 +661,17 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 		},
 	})
 	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_menu_welcome",
+		Source:  "kallisti",
+		Pattern: `^Welcome to the legendary lands of Kallisti`,
+		Callback: func(_ *automation.LineContext, _ []string) {
+			a.mu.Lock()
+			a.atMenu = false
+			a.enteredOnce = true
+			a.mu.Unlock()
+		},
+	})
+	_, _ = api.AddTrigger(&automation.Trigger{
 		Name:    "kallisti_menu_select_option",
 		Source:  "kallisti",
 		Pattern: `^Select an option:`,
