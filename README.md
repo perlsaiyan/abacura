@@ -1,103 +1,191 @@
-# abacura
+# Abacura
 
-This is a python implmentation of a MUD client, using the textual library.
+**Abacura** (named after *Farancia abacura*, the mud snake) is a modern, high-performance terminal MUD client built in **Go** ([`abacura-go/`](abacura-go/)).
 
-## Background
-I love automating my character.  I love progress bars and other cool UI elements.
-I want to use a terminal UI to MUD.
+> **Note on Legacy Python Version:** The original Python / Textual implementation in `abacura-core/` and `abacura-kallisti/` is now **legacy** and preserved for reference only. All active development, features, TUI improvements, Lua scripting, and AI / MCP agent integration live in **`abacura-go/`**.
 
-I've used tintin++ since 1993, but I've gotten to the point where things I want to do are either
-too complex, or too cumbersome to maintain in tintin.  I wrote
-[tintin-helper](https://github.com/perlsaiyan/tintin-helper) which scratched the itch for
-a while, but I want to do more, and I want to enable you to as well.
+---
 
-This project is named after Farancia abacura, the Mud snake.
+## Highlights (`abacura-go`)
 
-## Installation
-Via pipx:
+- **Fast Bubble Tea v2 TUI:** Multi-session tabs (`Ctrl+PgUp`/`Ctrl+PgDn`, `Shift+Tab`, `Ctrl+1..9`, clickable tabs), resizable sidebars, in-TUI Settings modal (`F9` / `#setup`), and 8 built-in color themes (`#theme`, Catppuccin Mocha default with native OSC 10/11 background).
+- **Atlas Mapping & Graphical Minimap:**
+  - Shared SQLite-backed world graph (`~/.local/share/abacura/abacura.db`) with instant A*/Dijkstra pathfinding (`#travel`, `atlas.find_path`).
+  - Crisp pixel-art Kitty Graphics / Sixel / Unicode halfblock tiles in both the sidebar and full-screen Big Map (`F8`) with zoom (`+`/`-`) and click-to-pathfind.
+  - **Virtual-VNUM & ASCII Minimap-Fingerprinted Mapper** for special no-VNUM (`?`) zones (e.g., Catalaunia), with `scan` neighbor pre-mapping and automatic re-localization after restarts.
+- **Sandboxed Lua Automation (`~/.config/abacura/scripts/`):**
+  - Auto-loaded & hot-reloaded via `fsnotify` on save — keep personal player automation cleanly outside the core repo.
+  - Triggers, aliases, commands, timers (`every`/`after`), priority task queues (`priority`/`heal`/`combat`/`move`/`nco`/`any`), character-scoped SQLite KV (`state.char_get`/`char_set`), and MUD telemetry (`char.*`, `room.*`, `atlas.*`, `session.gmcp`/`msdp`/`items`).
+- **MUD-Agnostic Core + Legends of Kallisti Adapter:**
+  - Full Telnet (GMCP, MSDP, MCCP2, NAWS, SGA/EOR/GA, TLS), secret-safe auto-login (`password_env` / `password_cmd`), in-session `#switch` character switcher, dual-queue tracking, and merged `Char.Items` durability telemetry.
+- **Native AI Copilot & Local MCP Server for Agents:**
+  - Built-in Streamable HTTP MCP server (`http://127.0.0.1:7331/mcp`) plus stdio bridge (`abacura mcp-bridge`) so external AI coding agents (Antigravity, Claude Code, Cursor, etc.) can inspect live MUD state, search FTS5 logs, compute Atlas paths, and optionally drive sessions under strict per-session autonomy & rate-limit guardrails.
+
+---
+
+## Building & Running (`abacura-go`)
+
+### Requirements
+- **Go 1.24+** (pure Go SQLite via `modernc.org/sqlite` — no CGo required)
+- A modern terminal with truecolor (Kitty, Ghostty, WezTerm, Alacritty, iTerm2, Foot, etc.; Kitty/Ghostty/WezTerm enable crisp pixel-art map tiles automatically)
+
+### Build from Source
 
 ```bash
-# for kallisti version
-pipx install abacura-kallisti --include-deps
-
-# or if you want the generic, non-kallisti version only
-pipx install abacura
+cd abacura-go
+go build -o bin/abacura ./cmd/abacura
 ```
 
-Check out the repository and run:
+Run the test suite (with race detector):
+
 ```bash
-virtualenv venv
-source venv/bin/activate
-pip install -r requirements.txt
+cd abacura-go
+go test -race ./...
 ```
-Note: If you intend on using the dev tools, use `requirements-dev.txt` instead.
 
-Launch with `abacura`.  You can specify `--config /path/to/config.file`,
-abacura will look in ~/.abacura by default, but a config file is not required.
+### Quick Start
 
-## Usage
-The app starts in the `#null` session.  You can use `#connect <name> <host> <port>`
-to connect to a MUD, or you can define a session in ~/.abacura and use `#connect <name>`.
-  For Legends of Kallisti, there is an add-on module on github
-at [abacura-kallisti](https://github.com/perlsaiyan/abacura-kallisti) which contains
-more advanced features that are specific to that MUD.
+```bash
+# Launch Abacura and open the F9 Setup modal to add sessions interactively:
+./abacura-go/bin/abacura
 
-## Documentation
-I'll be working on a user manual when i get close to a beta-quality release.
+# Auto-connect a configured session with the local MCP server enabled:
+./abacura-go/bin/abacura --mcp --start mychar
 
-## Contributing
+# Auto-connect all sessions marked auto_connect = true:
+./abacura-go/bin/abacura --start-all
+```
 
-Pull requests are welcome.  For major changes, please open an issue first to
-discuss what you would like to change.
+#### CLI Flags & Subcommands
 
-Please include information about your PR.
+| Flag / Subcommand | Description |
+|---|---|
+| `--config <path>` | Path to `config.toml` (default: `~/.config/abacura/config.toml`) |
+| `--start <s1,s2>` | Comma-separated session names to connect on startup |
+| `--start-all` | Connect all sessions with `auto_connect = true` |
+| `--mcp` | Enable the local Streamable HTTP MCP server |
+| `--mcp-addr <host:port>` | Override MCP bind address (default `127.0.0.1:7331`) |
+| `--version` | Print version and exit |
+| `abacura import ...` | Import legacy Python Abacura SQLite maps/data into Go Atlas |
+| `abacura mcp-bridge` | Stdio-to-HTTP MCP bridge for stdio-only MCP clients |
+
+### Configuration
+
+Copy [`abacura-go/config.example.toml`](abacura-go/config.example.toml) to `~/.config/abacura/config.toml`, or press **`F9`** (or type `#setup`) inside Abacura to create and edit sessions, themes, and AI/MCP settings without hand-editing TOML.
+
+Secrets (MUD passwords, LLM API keys) can be stored in `~/.config/abacura/.env` (automatically loaded on startup) and referenced via `password_env = "MUD_PASSWORD"` — passwords are sent via `SendSecret` and are never echoed or logged.
+
+---
+
+## Keybindings & Core Commands
+
+| Key / Command | Action |
+|---|---|
+| `F2` / `F3` | Toggle left / right sidebar |
+| `F5` | Toggle AI Copilot panel |
+| `F6` | Toggle split-pane view |
+| `F8` | Toggle full-screen Big Map (`+`/`-` zoom, click room to pathfind) |
+| `F9` / `#setup` | Open interactive Settings & Session Manager |
+| `Ctrl+PgUp` / `Ctrl+PgDn`, `Shift+Tab`, `Ctrl+1..9` | Switch active session tab |
+| `Ctrl+X` | Emergency AI Kill Switch (immediately forces session to `read-only`) |
+| `#theme [name]` | Live-switch color theme (`mocha`, `macchiato`, `frappe`, `tokyo`, `gruvbox`, `nord`, `rose-pine`, `terminal`) |
+| `#connect <name>` | Connect a configured session |
+| `#switch [<char>\|list\|menu]` | In-session Kallisti account character switcher |
+| `#ai mode <read-only\|confirm\|autonomous>` | Change live AI / MCP autonomy policy for the current session |
+| `#help` | List all built-in and Lua-registered commands |
+
+---
+
+## MCP Server Documentation (For AI Agents)
+
+Abacura includes a built-in **Streamable HTTP MCP server** bound to loopback (`http://127.0.0.1:7331/mcp`) so external AI agents can read live telemetry, inspect logs, query Atlas pathfinding, and (when explicitly permitted) send or queue MUD commands.
+
+### 1. Enable MCP in Abacura
+
+Either start with `--mcp`, or enable permanently in `~/.config/abacura/config.toml`:
+
+```toml
+[mcp]
+enabled = true
+bind_addr = "127.0.0.1:7331"
+auth_token = "" # optional bearer token for Authorization: Bearer <token>
+```
+
+### 2. Configure Your AI Agent
+
+#### Antigravity (`~/.gemini/config/mcp_config.json`) — Streamable HTTP
+
+```json
+{
+  "mcpServers": {
+    "abacura": {
+      "url": "http://127.0.0.1:7331/mcp"
+    }
+  }
+}
+```
+
+#### Claude Code / Streamable HTTP Clients
+
+```bash
+claude mcp add --transport http abacura http://127.0.0.1:7331/mcp
+```
+
+#### Stdio-Only MCP Clients (via `mcp-bridge`)
+
+```json
+{
+  "mcpServers": {
+    "abacura": {
+      "command": "/path/to/abacura-go/bin/abacura",
+      "args": ["mcp-bridge", "--url", "http://127.0.0.1:7331/mcp"]
+    }
+  }
+}
+```
+
+### 3. Autonomy Modes & Safety Guardrails
+
+Command execution through MCP (`send_command`, `queue_command`) is governed by the **same per-session autonomy policy** as the built-in AI Copilot:
+
+| Mode | Read Tools (`list_sessions`, `get_*`, `search_logs`, `find_path`) | Write Tools (`send_command`, `queue_command`) |
+|---|---|---|
+| `read-only` *(default)* | Allowed | **Blocked** |
+| `confirm` | Allowed | Queued for explicit `#ai approve` / `#ai deny` in the TUI |
+| `autonomous` | Allowed | Allowed (subject to `rate_limit_per_sec` & `blocked_commands`) |
+
+- Change mode live anytime with `#ai mode <read-only|confirm|autonomous>` or press **`Ctrl+X`** to instantly kill-switch back to `read-only`.
+- Set `autonomy = "autonomous"` and `rate_limit_per_sec = 5.0` under `[sessions.<name>]` in `config.toml` to persist permissions for a session.
+- Destructive commands in `blocked_commands` (e.g., `["delete", "quit"]`) are always denied.
+
+### 4. Available MCP Tools
+
+| Tool | Arguments | Description |
+|---|---|---|
+| `list_sessions` | `{}` | List all active MUD sessions with connection status, room, HP, combat flag, and autonomy mode |
+| `get_session_state` | `{"session": "<name>"}` | Full live vitals (HP/MP/SP, XP/TNL, Gold, Room, Area, Combat target/%, Wilderness flag) |
+| `get_recent_logs` | `{"session": "<name>", "limit": 40}` | Most recent output lines from a session (up to 80) |
+| `search_logs` | `{"session": "<name>", "query": "<fts5>", "limit": 25}` | Full-text SQLite FTS5 search over historical session logs |
+| `get_gmcp` | `{"session": "<name>", "package": "Char.Group"}` | Live GMCP package payload (omit `package` to list all received packages) |
+| `get_items` | `{"session": "<name>", "location": "worn"}` | Merged GMCP `Char.Items` for a location (default `"worn"`), including item condition/durability |
+| `find_path` | `{"session": "<name>", "destination": "<vnum\|bookmark>"}` | Shortest Atlas path from the session's current room to a vnum or named location bookmark |
+| `send_command` | `{"session": "<name>", "command": "<cmd>"}` | Execute a MUD or `#client` command (enforces autonomy policy, rate limit, and denylist) |
+| `queue_command` | `{"session": "<name>", "command": "<cmd>", "queue": "nco"}` | Enqueue a prioritized task (`priority`, `heal`, `combat`, `move`, `nco`, `any`) |
+
+---
+
+## Personal Lua Scripts
+
+Drop `.lua` files into `~/.config/abacura/scripts/` (outside this repository) to build personal automation. Files load alphabetically and hot-reload automatically when saved; prefix a filename with `_` (e.g., `_mychar.lua`) to keep it opt-in via `scripts = [...]` in a specific `[sessions.<name>]` block.
+
+For detailed Go architecture notes and additional configuration examples, see [`abacura-go/config.example.toml`](abacura-go/config.example.toml).
+
+---
+
+## Legacy Python Client
+
+The legacy Python/Textual client remains in [`abacura-core/`](abacura-core/) and [`abacura-kallisti/`](abacura-kallisti/) for historical reference and data migration (`abacura import`). New users should build and run **`abacura-go/`**.
 
 ## License
 
-Will likely be [MIT](https://choosealicense.com/licenses/mit/)
-
-## Sample configuration file (~/.abacura)
-* named sections can be used with `#connect <section>` to avoid typing host
-* `css_path` can be used to replace the default Textual CSS configuration
-* `screen_class` can be used to replace the default screen layout
-
-```toml
-# Global config for abacura
-[global]
-module_paths = []
-sound_dir = "/path/to/sounds"
-
-[samplecharactername]
-account_name = "accountname"
-character_name = "charname"
-modules = ["abacura_kallisti"]
-screen_class = "abacura_kallisti.screens.BetterKallistiScreen"
-host = "kallistimud.com"
-port = 4000
-ring_size = 1000000
-log_dir = "~/log/abacura/charname"
-log_file = "%Y-%m-%d.log"
-```
-
-## State of things
-Working:
-* Custom per-session screen layouts
-* sessions via the `#connect` command (should rename to #session)
-* `#config` command to view config, or `#config <section>` to view specific section
-* scrollback
-* MSDP parsing (specific to Legends of Kallisti for complex values, view with `#msdp` command)
-* TOML config in ~/.abacura, but defaults if it doesn't exist
-* Commands, Triggers, Actions, Timers
-* Session PluginManager - mud- or player-specific stuff goes here
-
-todo:
-* Per Player/Session variables
-* Persistent per-session in-game configuration and preferences
-* Many stock widgets, modal dialogs, etc
-* Trigger matching on ansi-color or plaintext
-* Websocket/REST API support
-* Logging
-* SSL support
-* GCMP and other telnet sub protocols
-* Features comparable to my other project [tintin-helper](https://github.com/perlsaiyan/tintin-helper)
-* Custom script support
+[MIT](https://choosealicense.com/licenses/mit/)

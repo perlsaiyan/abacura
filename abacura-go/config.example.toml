@@ -8,6 +8,7 @@ script_dirs = ["~/.config/abacura/scripts"]
 ring_size = 100000
 scrollback_lines = 10000
 graphics_protocol = "auto" # auto | kitty | sixel | halfblock | none
+theme = "mocha"            # mocha | macchiato | frappe | tokyo | gruvbox | nord | rose-pine | terminal
 
 [mcp]
 enabled = false
