@@ -1985,6 +1985,14 @@ func (a *Adapter) RenderRightPanel(width int) string {
 		keyStyle.Render("AC:"), st.AC, keyStyle.Render("Dam:"), st.Damroll, keyStyle.Render("Hit:"), st.Hitroll)
 	if st.Wield != "" {
 		fmt.Fprintf(&b, "%s %s\n", keyStyle.Render("Wld:"), trimLen(st.Wield, max(6, width-6)))
+	} else {
+		fmt.Fprintf(&b, "%s %s\n", keyStyle.Render("Wld:"), warnStyle.Render("(none)"))
+	}
+	if st.Hold != "" {
+		fmt.Fprintf(&b, "%s %s\n", keyStyle.Render("Hld:"), trimLen(st.Hold, max(6, width-6)))
+	}
+	if st.Quick != "" {
+		fmt.Fprintf(&b, "%s %s\n", keyStyle.Render("Qdr:"), trimLen(st.Quick, max(6, width-6)))
 	}
 	if st.Opponent != "" {
 		oppLabel := st.Opponent

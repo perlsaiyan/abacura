@@ -1,6 +1,7 @@
 package kallisti
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
@@ -283,6 +284,10 @@ func TestGMCPCombatClearAndWornWeaponSync(t *testing.T) {
 	st := a.Snapshot()
 	if st.Wield != "a heavy flaming broadsword" || st.Hold != "the spine of a stingray" || st.Quick != "the Fulgent Harvest" {
 		t.Fatalf("expected worn slots synced from GMCP items, got wield=%q hold=%q quick=%q", st.Wield, st.Hold, st.Quick)
+	}
+	panel := a.RenderRightPanel(34)
+	if !strings.Contains(panel, "Wld:") || !strings.Contains(panel, "Hld:") || !strings.Contains(panel, "Qdr:") {
+		t.Fatalf("expected Wld/Hld/Qdr in Combat sidebar panel, got:\n%s", panel)
 	}
 }
 
