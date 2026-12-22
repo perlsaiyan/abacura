@@ -123,6 +123,7 @@ type Adapter struct {
 	msdpDraft      msdpRoomDraft
 	pendingFlags   map[string]map[string]bool
 	wild           WildernessGrid
+	vmap           *VirtualMapper
 	watcher        RoomWatcher
 	odometer       *Odometer
 	api            mud.SessionAPI
@@ -144,6 +145,7 @@ func New() *Adapter {
 			Affects:   make(map[string]string),
 		},
 		pendingFlags: make(map[string]map[string]bool),
+		vmap:         newVirtualMapper(),
 		odometer:     NewOdometer(),
 	}
 }
@@ -495,6 +497,9 @@ func (a *Adapter) ConfigureWorld(w *atlas.World) {
 func (a *Adapter) InitSession(api mud.SessionAPI) {
 	a.mu.Lock()
 	a.api = api
+	if api != nil {
+		a.vmap.LoadFromWorld(api.World())
+	}
 	a.mu.Unlock()
 
 	inGame := func() bool {
@@ -528,6 +533,7 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 		a.state.Shield = ""
 		a.state.Quick = ""
 		a.state.MudQueue = 0
+		a.vmap.Reset()
 		a.mu.Unlock()
 	}
 
@@ -1353,10 +1359,11 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			a.atMenu = false
 			a.enteredOnce = true
 			a.msdpDraft = msdpRoomDraft{}
+			rawVnum := a.state.RoomVnum
 			if s, ok := strField(m, "vnum"); ok {
-				a.state.RoomVnum = s
+				rawVnum = s
 			} else if s, ok := strField(m, "num"); ok {
-				a.state.RoomVnum = s
+				rawVnum = s
 			}
 			if s, ok := strField(m, "name"); ok {
 				a.state.RoomName = s
@@ -1377,7 +1384,26 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 				}
 				a.state.RoomExits = exits
 			}
-			a.upsertRoomFromStateLocked()
+
+			if rawVnum == "" || rawVnum == "?" {
+				var w *atlas.World
+				if a.api != nil {
+					w = a.api.World()
+				}
+				if vnum, varea, ok := a.vmap.OnUnknownRoom(w, a.state.RoomName, a.state.AreaName, a.state.RoomTerrain, a.state.RoomExits); ok {
+					a.state.RoomVnum = vnum
+					if varea != "" {
+						a.state.AreaName = varea
+					}
+					a.applyPendingFlagsToRoomLocked(w, vnum)
+				} else {
+					a.state.RoomVnum = rawVnum
+				}
+			} else {
+				a.state.RoomVnum = rawVnum
+				a.vmap.OnRealRoom(rawVnum)
+				a.upsertRoomFromStateLocked()
+			}
 		}
 	}
 }
@@ -1599,9 +1625,39 @@ func (a *Adapter) OnMSDP(variable string, value any) {
 
 func (a *Adapter) OnLine(raw, stripped string) {
 	a.mu.Lock()
+	var w *atlas.World
+	if a.api != nil {
+		w = a.api.World()
+	}
+	if vnum, varea, changed := a.vmap.OnLine(w, stripped); changed && vnum != "" {
+		a.state.RoomVnum = vnum
+		if varea != "" {
+			if varea != a.state.AreaName {
+				a.odometer.Start(varea, a.state.XP, a.state.Gold+a.state.BankGold)
+			}
+			a.state.AreaName = varea
+		}
+		a.applyPendingFlagsToRoomLocked(w, vnum)
+	}
 	area := a.state.AreaName
 	a.watcher.OnLine(raw, stripped, area)
 	a.mu.Unlock()
+}
+
+func (a *Adapter) applyPendingFlagsToRoomLocked(w *atlas.World, vnum string) {
+	if w == nil || vnum == "" || vnum == "?" || a.state.RoomName == "" {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(a.state.RoomName))
+	flags, ok := a.pendingFlags[key]
+	if !ok {
+		return
+	}
+	if r, exists := w.GetRoom(vnum); exists {
+		applyRoomFlags(&r, flags)
+		w.UpsertRoom(r)
+	}
+	delete(a.pendingFlags, key)
 }
 
 func (a *Adapter) OnPrompt(_, _ string) {

@@ -1,0 +1,143 @@
+package kallisti
+
+import (
+	"testing"
+
+	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
+)
+
+func TestVirtualMapper_CatalauniaFlowScanAndRelocalize(t *testing.T) {
+	w := atlas.NewWorld("kallisti", nil)
+	defer w.Close()
+
+	a := New()
+	a.InitSession(&testSessionAPI{w: w})
+
+	// 1. Arrive at the fixed Catalaunia anchor: Emerging from the Strange Glade -> v:catalaunia:0,-1
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num":     "?",
+		"name":    "Emerging from the Strange Glade",
+		"area":    "Unknown",
+		"terrain": "Field",
+		"exits":   map[string]any{"north": "?", "south": "?"},
+	})
+	if got := a.Snapshot().RoomVnum; got != "v:catalaunia:0,-1" {
+		t.Fatalf("anchor vnum = %q, want v:catalaunia:0,-1", got)
+	}
+	if got := a.Snapshot().AreaName; got != "Catalaunia" {
+		t.Fatalf("anchor area = %q, want Catalaunia", got)
+	}
+
+	// 2. Step north into Along the River -> v:catalaunia:0,0 (GMCP arrives right before "You ride north.")
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num":     "?",
+		"name":    "Along the River",
+		"area":    "Unknown",
+		"terrain": "Field",
+		"exits":   map[string]any{"north": "?", "east": "?", "south": "?", "west": "?"},
+	})
+	a.OnLine("You ride north.", "You ride north.")
+	for _, line := range []string{
+		"",
+		"      ...",
+		"     ..@..",
+		"      ..(",
+		"",
+		"Along the River                                         1am |    N",
+	} {
+		a.OnLine(line, line)
+	}
+	if got := a.Snapshot().RoomVnum; got != "v:catalaunia:0,0" {
+		t.Fatalf("river vnum = %q, want v:catalaunia:0,0", got)
+	}
+
+	// Verify bidirectional link between anchor and river room
+	anchor, ok := w.GetRoom("v:catalaunia:0,-1")
+	if !ok || anchor.Exits["north"].ToVnum != "v:catalaunia:0,0" {
+		t.Fatalf("expected anchor north -> v:catalaunia:0,0, got %+v", anchor.Exits)
+	}
+	river, ok := w.GetRoom("v:catalaunia:0,0")
+	if !ok || river.Exits["south"].ToVnum != "v:catalaunia:0,-1" {
+		t.Fatalf("expected river south -> v:catalaunia:0,-1, got %+v", river.Exits)
+	}
+
+	// 3. Step east into Fields -> v:catalaunia:1,0 and scan an adjacent War Room to the north & east
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num":     "?",
+		"name":    "On the Catalaunian Fields",
+		"area":    "Unknown",
+		"terrain": "Field",
+		"exits":   map[string]any{"north": "?", "east": "?", "west": "?"},
+	})
+	a.OnLine("You ride east.", "You ride east.")
+	fieldMM := []string{
+		"       o........",
+		"      ........@..",
+		"       ..........",
+		"             ...",
+		"",
+		"On the Catalaunian Fields                              12pm |    N",
+	}
+	for _, line := range fieldMM {
+		a.OnLine(line, line)
+	}
+	if got := a.Snapshot().RoomVnum; got != "v:catalaunia:1,0" {
+		t.Fatalf("field vnum = %q, want v:catalaunia:1,0", got)
+	}
+
+	// Scan reveals two War Rooms adjacent to (1,0)
+	a.OnLine("North - The Ostrogoth War Room", "North - The Ostrogoth War Room")
+	a.OnLine("East  - War Room of Ardaric the Goth", "East  - War Room of Ardaric the Goth")
+
+	warN, ok := w.GetRoom("v:catalaunia:1,1")
+	if !ok || warN.Name != "The Ostrogoth War Room" || warN.Terrain != "Inside" {
+		t.Fatalf("expected scanned Ostrogoth War Room at v:catalaunia:1,1 (Inside), got ok=%v room=%+v", ok, warN)
+	}
+	warE, ok := w.GetRoom("v:catalaunia:2,0")
+	if !ok || warE.Name != "War Room of Ardaric the Goth" || warE.Terrain != "Inside" {
+		t.Fatalf("expected scanned Ardaric War Room at v:catalaunia:2,0 (Inside), got ok=%v room=%+v", ok, warE)
+	}
+
+	// 4. Verify Atlas pathfinding & Kitty/Sixel graphical tile rendering work natively on virtual vnums!
+	path, found := w.FindPath("v:catalaunia:0,-1", "v:catalaunia:2,0", atlas.PathOptions{})
+	if !found || len(path.Commands()) != 3 {
+		t.Fatalf("FindPath across virtual rooms failed: found=%v path=%+v", found, path)
+	}
+	img := w.RenderTileImage("v:catalaunia:1,0", 24, 16, 16)
+	if img == nil || img.Bounds().Dx() <= 0 || img.Bounds().Dy() <= 0 {
+		t.Fatalf("RenderTileImage on virtual vnum returned invalid image: %v", img)
+	}
+
+	// 5. Simulate fresh client restart mid-Catalaunia (new Adapter sharing same World):
+	// Sending `look` with the exact same ASCII minimap must auto-localize to v:catalaunia:1,0!
+	a2 := New()
+	a2.InitSession(&testSessionAPI{w: w})
+	a2.OnGMCP("Room.Info", nil, map[string]any{
+		"num":     "?",
+		"name":    "On the Catalaunian Fields",
+		"area":    "Unknown",
+		"terrain": "Field",
+		"exits":   map[string]any{"north": "?", "east": "?", "west": "?"},
+	})
+	for _, line := range fieldMM {
+		a2.OnLine(line, line)
+	}
+	if got := a2.Snapshot().RoomVnum; got != "v:catalaunia:1,0" {
+		t.Fatalf("auto-localization after restart = %q, want v:catalaunia:1,0", got)
+	}
+
+	// 6. Leaving the "?" zone via recall to Midgaard Temple [3001] cleanly exits virtual mode
+	a2.OnGMCP("Room.Info", nil, map[string]any{
+		"num":     "3001",
+		"name":    "The Temple Of Midgaard",
+		"area":    "Midgaard City",
+		"terrain": "Inside",
+		"exits":   map[string]any{"south": "3005"},
+	})
+	if got := a2.Snapshot().RoomVnum; got != "3001" {
+		t.Fatalf("after recall vnum = %q, want 3001", got)
+	}
+	if a2.vmap.inUnknown {
+		t.Fatalf("expected vmap.inUnknown=false after real room")
+	}
+}

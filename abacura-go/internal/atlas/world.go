@@ -311,11 +311,7 @@ func (w *World) GetRoom(vnum string) (Room, bool) {
 		w.mu.RUnlock()
 		return Room{}, false
 	}
-	cp := *r
-	cp.Exits = make(map[string]Exit, len(r.Exits))
-	for k, v := range r.Exits {
-		cp.Exits[k] = v
-	}
+	cp := *cloneRoom(r)
 	w.mu.RUnlock()
 
 	if dyn != nil {
@@ -326,6 +322,19 @@ func (w *World) GetRoom(vnum string) (Room, bool) {
 		}
 	}
 	return cp, true
+}
+
+// RoomsWithPrefix returns copies of all rooms whose Vnum starts with prefix.
+func (w *World) RoomsWithPrefix(prefix string) []Room {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	var out []Room
+	for vnum, r := range w.rooms {
+		if strings.HasPrefix(vnum, prefix) {
+			out = append(out, *cloneRoom(r))
+		}
+	}
+	return out
 }
 
 // UpsertRoom updates a room in memory and schedules an async SQLite write.
@@ -340,9 +349,8 @@ func (w *World) UpsertRoom(r Room) {
 		r.Exits = make(map[string]Exit)
 	}
 
-	cp := r
-	cp.Exits = make(map[string]Exit, len(r.Exits))
-	for k, v := range r.Exits {
+	cp := *cloneRoom(&r)
+	for k, v := range cp.Exits {
 		v.FromVnum = r.Vnum
 		cp.Exits[k] = v
 	}
@@ -352,7 +360,7 @@ func (w *World) UpsertRoom(r Room) {
 	w.version++
 	w.mu.Unlock()
 
-	w.enqueueSave(&cp)
+	w.enqueueSave(cloneRoom(&cp))
 }
 
 // DeleteRoom removes a room from memory and SQLite.
@@ -618,6 +626,18 @@ func cloneRoom(r *Room) *Room {
 	cp.Exits = make(map[string]Exit, len(r.Exits))
 	for k, v := range r.Exits {
 		cp.Exits[k] = v
+	}
+	if r.Metadata != nil {
+		cp.Metadata = make(map[string]any, len(r.Metadata))
+		for k, v := range r.Metadata {
+			if sl, ok := v.([]string); ok {
+				cp.Metadata[k] = append([]string(nil), sl...)
+			} else if slAny, ok := v.([]any); ok {
+				cp.Metadata[k] = append([]any(nil), slAny...)
+			} else {
+				cp.Metadata[k] = v
+			}
+		}
 	}
 	return &cp
 }
