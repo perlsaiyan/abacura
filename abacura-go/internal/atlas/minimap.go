@@ -66,7 +66,7 @@ func (w *World) BuildBFSGrid(startVnum string, width, height int) [][]*Room {
 				return
 			}
 			var toVnum string
-			if ex, ok := room.Exits[dir]; ok {
+			if ex, ok := room.Exits[dir]; ok && ex.ToVnum != "" && ex.ToVnum != "?" {
 				toVnum = ex.ToVnum
 			} else if w.dynamicExits != nil {
 				if dynEx, ok := w.dynamicExits(pt.vnum)[dir]; ok {

@@ -121,3 +121,63 @@ func BenchmarkRenderTileImage(b *testing.B) {
 		}
 	}
 }
+
+func buildWildernessWorld(size int) *World {
+	w := NewWorld("kallisti", nil)
+	terrains := []string{"Field", "Field", "Forest", "Forest", "Hills", "Water", "Mountains", "Desert", "Bridge"}
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			id := fmt.Sprintf("%d", 70000+y*351+x)
+			exits := make(map[string]Exit)
+			if x > 0 {
+				exits["west"] = Exit{FromVnum: id, Direction: "west", ToVnum: fmt.Sprintf("%d", 70000+y*351+(x-1)), MaxLevel: 110}
+			}
+			if x+1 < size {
+				exits["east"] = Exit{FromVnum: id, Direction: "east", ToVnum: fmt.Sprintf("%d", 70000+y*351+(x+1)), MaxLevel: 110}
+			}
+			if y > 0 {
+				exits["north"] = Exit{FromVnum: id, Direction: "north", ToVnum: fmt.Sprintf("%d", 70000+(y-1)*351+x), MaxLevel: 110}
+			}
+			if y+1 < size {
+				exits["south"] = Exit{FromVnum: id, Direction: "south", ToVnum: fmt.Sprintf("%d", 70000+(y+1)*351+x), MaxLevel: 110}
+			}
+			// Cluster biomes in 4x4 patches so grouped interior & border blending both get exercised!
+			tIdx := ((y / 4) * 3 + (x / 4)) % len(terrains)
+			w.UpsertRoom(Room{
+				MUD:      "kallisti",
+				Vnum:     id,
+				Name:     terrains[tIdx],
+				AreaName: "The Wilderness",
+				Terrain:  terrains[tIdx],
+				Exits:    exits,
+			})
+		}
+	}
+	return w
+}
+
+func TestRenderTileImageWildernessSeamless(t *testing.T) {
+	w := buildWildernessWorld(25)
+	center := fmt.Sprintf("%d", 70000+12*351+12)
+	img := w.RenderTileImage(center, 28, 15, 24)
+	if img == nil || img.Bounds().Dx() < 72 || img.Bounds().Dy() < 72 {
+		t.Fatalf("unexpected wilderness tile image bounds: %v", img)
+	}
+	// Verify seamless edge-to-edge tiles: pixel on boundary between two adjacent tiles should NOT be fog-of-war black.
+	edgeCol := img.RGBAAt(24, 24)
+	if edgeCol.R == 20 && edgeCol.G == 21 && edgeCol.B == 32 {
+		t.Fatalf("expected seamless merged wilderness tile across boundary, got fog color %+v", edgeCol)
+	}
+}
+
+func BenchmarkRenderTileImageWilderness(b *testing.B) {
+	w := buildWildernessWorld(30)
+	center := fmt.Sprintf("%d", 70000+15*351+15)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		img := w.RenderTileImage(center, 28, 15, 24)
+		if img == nil {
+			b.Fatal("nil wilderness tile image")
+		}
+	}
+}
