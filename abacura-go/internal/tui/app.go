@@ -870,13 +870,14 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case "alt+left":
+	case "alt+left", "ctrl+pgup":
 		return m, m.switchTabDelta(-1)
 
-	case "alt+right":
+	case "alt+right", "ctrl+pgdown", "shift+tab":
 		return m, m.switchTabDelta(1)
 
-	case "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9":
+	case "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9",
+		"ctrl+1", "ctrl+2", "ctrl+3", "ctrl+4", "ctrl+5", "ctrl+6", "ctrl+7", "ctrl+8", "ctrl+9":
 		idx := int(key[len(key)-1] - '1')
 		names := m.mgr.SessionNames()
 		if idx >= 0 && idx < len(names) {
