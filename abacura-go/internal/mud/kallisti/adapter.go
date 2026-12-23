@@ -217,9 +217,16 @@ func (a *Adapter) RegisterLua(L *glua.LState) {
 	roomTbl.RawSetString("no_magic", L.NewFunction(func(L *glua.LState) int {
 		a.mu.RLock()
 		vnum := a.state.RoomVnum
+		roomName := strings.TrimSpace(a.state.RoomName)
 		sr := a.watcher.LastRoom()
 		api := a.api
 		a.mu.RUnlock()
+		// When RoomWatcher parsed a fresh authoritative header for the current room, trust its live
+		// NoMagic flag directly so a stale Atlas flag can never falsely disable spellcasting/healing.
+		if sr.HasHeader && sr.Name != "" && roomName != "" && strings.EqualFold(strings.TrimSpace(sr.Name), roomName) {
+			L.Push(glua.LBool(sr.Flags["NoMagic"]))
+			return 1
+		}
 		noMagic := sr.Flags["NoMagic"]
 		if !noMagic && api != nil && api.World() != nil && vnum != "" {
 			if r, ok := api.World().GetRoom(vnum); ok && r.NoMagic {
@@ -232,6 +239,7 @@ func (a *Adapter) RegisterLua(L *glua.LState) {
 	roomTbl.RawSetString("flags", L.NewFunction(func(L *glua.LState) int {
 		a.mu.RLock()
 		vnum := a.state.RoomVnum
+		roomName := strings.TrimSpace(a.state.RoomName)
 		sr := a.watcher.LastRoom()
 		api := a.api
 		a.mu.RUnlock()
@@ -241,16 +249,19 @@ func (a *Adapter) RegisterLua(L *glua.LState) {
 				tbl.RawSetString(k, glua.LTrue)
 			}
 		}
+		liveHeader := sr.HasHeader && sr.Name != "" && roomName != "" && strings.EqualFold(strings.TrimSpace(sr.Name), roomName)
 		if api != nil && api.World() != nil && vnum != "" {
 			if r, ok := api.World().GetRoom(vnum); ok {
-				if r.NoMagic {
-					tbl.RawSetString("NoMagic", glua.LTrue)
-				}
-				if r.Bank {
-					tbl.RawSetString("Bank", glua.LTrue)
-				}
-				if r.SetRecall {
-					tbl.RawSetString("SetRecall", glua.LTrue)
+				if !liveHeader {
+					if r.NoMagic {
+						tbl.RawSetString("NoMagic", glua.LTrue)
+					}
+					if r.Bank {
+						tbl.RawSetString("Bank", glua.LTrue)
+					}
+					if r.SetRecall {
+						tbl.RawSetString("SetRecall", glua.LTrue)
+					}
 				}
 				if r.Peaceful {
 					tbl.RawSetString("Peaceful", glua.LTrue)
@@ -1776,7 +1787,10 @@ func (a *Adapter) OnPrompt(_, _ string) {
 	}
 	a.mu.Unlock()
 
-	if api == nil || st.RoomVnum == "" || st.RoomVnum == "?" || len(sr.Flags) == 0 {
+	if api == nil || st.RoomVnum == "" || st.RoomVnum == "?" {
+		return
+	}
+	if !sr.HasHeader && len(sr.Flags) == 0 {
 		return
 	}
 	w := api.World()
@@ -1787,8 +1801,33 @@ func (a *Adapter) OnPrompt(_, _ string) {
 	if !exists {
 		return
 	}
-	applyRoomFlags(&existing, sr.Flags)
-	w.UpsertRoom(existing)
+	if sr.HasHeader {
+		if syncRoomHeaderFlags(&existing, sr.Flags) {
+			w.UpsertRoom(existing)
+		}
+	} else if len(sr.Flags) > 0 {
+		applyRoomFlags(&existing, sr.Flags)
+		w.UpsertRoom(existing)
+	}
+}
+
+func syncRoomHeaderFlags(r *atlas.Room, flags map[string]bool) bool {
+	changed := false
+	set := func(dst *bool, val bool) {
+		if *dst != val {
+			*dst = val
+			changed = true
+		}
+	}
+	set(&r.Bank, flags["Bank"])
+	set(&r.SetRecall, flags["SetRecall"])
+	set(&r.WildMagic, flags["Wild Magic"])
+	set(&r.RegenHP, flags["RegenHp"])
+	set(&r.RegenMP, flags["RegenMp"])
+	set(&r.RegenSP, flags["RegenSp"])
+	set(&r.NoMagic, flags["NoMagic"])
+	set(&r.NoRecall, flags["Warded"])
+	return changed
 }
 
 func applyRoomFlags(r *atlas.Room, flags map[string]bool) {

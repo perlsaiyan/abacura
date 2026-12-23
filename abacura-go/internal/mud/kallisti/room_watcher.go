@@ -12,6 +12,7 @@ type ScannedRoom struct {
 	Name       string
 	AreaName   string
 	Terrain    string
+	HasHeader  bool
 	Flags      map[string]bool
 	Exits      []string
 	Mobs       []ScannedEntity
@@ -129,6 +130,7 @@ func ParseRoomLines(lines []rawLine) ScannedRoom {
 
 	if strings.Contains(lines[0].stripped, "|") && len(lines) >= 3 {
 		headerEnd = 3
+		sr.HasHeader = true
 		if m := reCompass0.FindStringSubmatch(lines[0].stripped); m != nil {
 			sr.Name = strings.TrimSpace(m[1])
 			exitsStr += m[3]
@@ -137,6 +139,7 @@ func ParseRoomLines(lines []rawLine) ScannedRoom {
 		exitsStr += lines[1].stripped + lines[2].stripped
 	} else {
 		if m := reHeaderPlain.FindStringSubmatch(lines[0].stripped); m != nil {
+			sr.HasHeader = true
 			sr.Name = strings.TrimSpace(m[1])
 			headerFlagsStr = m[2]
 			exitsStr = m[3]

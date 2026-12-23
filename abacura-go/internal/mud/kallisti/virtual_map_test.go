@@ -141,3 +141,74 @@ func TestVirtualMapper_CatalauniaFlowScanAndRelocalize(t *testing.T) {
 		t.Fatalf("expected vmap.inUnknown=false after real room")
 	}
 }
+
+func TestVirtualMapper_FixedAnchorMoveDoesNotDoubleAdvanceOrPoisonNoMagic(t *testing.T) {
+	w := atlas.NewWorld("kallisti", nil)
+	defer w.Close()
+
+	// Seed a stale poisoned NoMagic flag on v:catalaunia:0,0 to verify self-healing too.
+	w.UpsertRoom(atlas.Room{
+		MUD:     "kallisti",
+		Vnum:    "v:catalaunia:0,0",
+		Name:    "Along the River",
+		NoMagic: true,
+		Exits:   make(map[string]atlas.Exit),
+	})
+
+	a := New()
+	a.InitSession(&testSessionAPI{w: w})
+
+	// 1. Start in Strange Glade (entered from a real room).
+	a.OnGMCP("Room.Info", nil, map[string]any{"num": "22465", "name": "Glade Edge", "area": "Wild", "terrain": "Forest"})
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "?", "name": "Lost in a Strange Glade", "area": "Unknown", "terrain": "Field",
+		"exits": map[string]any{"north": "?", "south": "?"},
+	})
+	a.OnLine("You ride north.", "You ride north.")
+	if got := a.Snapshot().RoomVnum; got != "v:glade:0,0" {
+		t.Fatalf("glade vnum = %q, want v:glade:0,0", got)
+	}
+
+	// 2. Step north into Emerging from the Strange Glade: GMCP arrives BEFORE "You ride north.",
+	// followed by its [ NoMagic ] room header and prompt.
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "?", "name": "Emerging from the Strange Glade", "area": "Unknown", "terrain": "Field",
+		"exits": map[string]any{"north": "?", "south": "?"},
+	})
+	a.OnLine("You ride north.", "You ride north.")
+	a.OnLine("\x1b[1;35mEmerging from the Strange Glade                     7am |    N", "Emerging from the Strange Glade                     7am |    N")
+	a.OnLine("\x1b[1;32mField                                            cloudy | W -+- E", "Field                                            cloudy | W -+- E")
+	a.OnLine("\x1b[0m[ \x1b[1;34mNoMagic \x1b[0m]                                             |    S", "[ NoMagic ]                                             |    S")
+	a.OnPrompt("< Pif | 9618h 10226m > ", "< Pif | 9618h 10226m > ")
+
+	if got := a.Snapshot().RoomVnum; got != "v:catalaunia:0,-1" {
+		t.Fatalf("after entering anchor with move line: vnum = %q, want v:catalaunia:0,-1", got)
+	}
+	anchor, ok := w.GetRoom("v:catalaunia:0,-1")
+	if !ok || !anchor.NoMagic {
+		t.Fatalf("expected v:catalaunia:0,-1 to have NoMagic=true, got ok=%v room=%+v", ok, anchor)
+	}
+	glade, ok := w.GetRoom("v:glade:0,0")
+	if !ok || glade.Exits["north"].ToVnum != "v:catalaunia:0,-1" {
+		t.Fatalf("expected v:glade:0,0 north -> v:catalaunia:0,-1, got %+v", glade.Exits)
+	}
+
+	// 3. Now step north from Emerging from the Strange Glade into Along the River (NO NoMagic header).
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "?", "name": "Along the River", "area": "Unknown", "terrain": "Field",
+		"exits": map[string]any{"north": "?", "east": "?", "west": "?"},
+	})
+	a.OnLine("You ride north.", "You ride north.")
+	a.OnLine("\x1b[1;35mAlong the River                                     8am |    N", "Along the River                                     8am |    N")
+	a.OnLine("\x1b[1;32mField                                           raining | W -+- E", "Field                                           raining | W -+- E")
+	a.OnLine("                                                        |        ", "                                                        |        ")
+	a.OnPrompt("< Pif | 9618h 10226m > ", "< Pif | 9618h 10226m > ")
+
+	if got := a.Snapshot().RoomVnum; got != "v:catalaunia:0,0" {
+		t.Fatalf("after stepping north to river: vnum = %q, want v:catalaunia:0,0", got)
+	}
+	river, ok := w.GetRoom("v:catalaunia:0,0")
+	if !ok || river.NoMagic {
+		t.Fatalf("expected stale NoMagic on v:catalaunia:0,0 to be cleared by live header, got ok=%v no_magic=%v", ok, river.NoMagic)
+	}
+}

@@ -56,19 +56,21 @@ type pendingUnknownRoom struct {
 // movement tracking, `scan` neighbor pre-mapping, and ASCII minimap fingerprinting for
 // automatic re-localization across reconnects and restarts.
 type VirtualMapper struct {
-	inUnknown     bool
-	anchored      bool
-	zone          string
-	pos           coord3
-	curVnum       string
-	lastRealVnum  string
-	enteredReal   string
-	pending       pendingUnknownRoom
-	hasPending    bool
-	minimapBuf    []string
-	minimapHasAt  bool
-	fpIndex       map[string]string // fingerprint -> persisted anchored virtual vnum
-	indexLoaded   bool
+	inUnknown      bool
+	anchored       bool
+	justAnchored   bool
+	anchorFromVnum string
+	zone           string
+	pos            coord3
+	curVnum        string
+	lastRealVnum   string
+	enteredReal    string
+	pending        pendingUnknownRoom
+	hasPending     bool
+	minimapBuf     []string
+	minimapHasAt   bool
+	fpIndex        map[string]string // fingerprint -> persisted anchored virtual vnum
+	indexLoaded    bool
 }
 
 func newVirtualMapper() *VirtualMapper {
@@ -81,6 +83,8 @@ func newVirtualMapper() *VirtualMapper {
 func (vm *VirtualMapper) Reset() {
 	vm.inUnknown = false
 	vm.anchored = false
+	vm.justAnchored = false
+	vm.anchorFromVnum = ""
 	vm.zone = ""
 	vm.pos = coord3{}
 	vm.curVnum = ""
@@ -138,6 +142,8 @@ func (vm *VirtualMapper) OnUnknownRoom(w *atlas.World, name, area, terrain strin
 
 	wasUnknown := vm.inUnknown
 	vm.inUnknown = true
+	vm.justAnchored = false
+	vm.anchorFromVnum = ""
 	vm.hasPending = true
 	vm.pending = pendingUnknownRoom{
 		name:    strings.TrimSpace(name),
@@ -155,10 +161,19 @@ func (vm *VirtualMapper) OnUnknownRoom(w *atlas.World, name, area, terrain strin
 	// Fixed well-known anchors immediately establish the exact persistent coordinate frame.
 	if zone, anchorPos, anchorArea, ok := fixedVirtualAnchor(vm.pending.name); ok {
 		prevVnum := vm.curVnum
+		targetVnum := formatVirtualVnum(zone, anchorPos)
+		if prevVnum != targetVnum {
+			vm.justAnchored = true
+			if prevVnum != "" {
+				vm.anchorFromVnum = prevVnum
+			} else {
+				vm.anchorFromVnum = vm.enteredReal
+			}
+		}
 		vm.zone = zone
 		vm.pos = anchorPos
 		vm.anchored = true
-		vm.curVnum = formatVirtualVnum(zone, anchorPos)
+		vm.curVnum = targetVnum
 		if anchorArea != "" {
 			vm.pending.area = anchorArea
 		}
@@ -210,6 +225,8 @@ func (vm *VirtualMapper) OnLine(w *atlas.World, stripped string) (string, string
 
 	// 3. Room header line ("On the Catalaunian Fields   12pm |    N") finalizes captured ASCII minimap.
 	if m := reRoomHeader.FindStringSubmatch(trimmed); m != nil {
+		vm.justAnchored = false
+		vm.anchorFromVnum = ""
 		roomTitle := strings.TrimSpace(m[1])
 		if roomTitle != "" && vm.pending.name == "" {
 			vm.pending.name = roomTitle
@@ -253,6 +270,22 @@ func (vm *VirtualMapper) advanceMove(w *atlas.World, dir string) (string, string
 	delta, ok := dirDelta[dir]
 	if !ok {
 		return vm.curVnum, vm.effectiveArea()
+	}
+
+	// GMCP Room.Info for a fixed anchor (e.g. "Emerging from the Strange Glade") arrives
+	// right before the matching "You ride <dir>." line for that same step. Link the entry
+	// exit and stay on the anchor instead of double-advancing past it!
+	if vm.justAnchored {
+		vm.justAnchored = false
+		from := vm.anchorFromVnum
+		vm.anchorFromVnum = ""
+		if _, _, _, isAnchor := fixedVirtualAnchor(vm.pending.name); isAnchor {
+			if w != nil && from != "" {
+				vm.upsertCurrent(w, from, dir)
+			}
+			vm.enteredReal = ""
+			return vm.curVnum, vm.effectiveArea()
+		}
 	}
 
 	// First move into a "?" zone from a known real vnum establishes a persistent anchored zone.
