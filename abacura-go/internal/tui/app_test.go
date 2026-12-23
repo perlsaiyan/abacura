@@ -495,3 +495,56 @@ func TestEngineBatchMsgAndSidebarRenderCache(t *testing.T) {
 		t.Fatalf("UIEventPanelsUpdated must invalidate sidebar cache keys")
 	}
 }
+
+func TestCtrlFScrollbackSearchFlow(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.FilePath = filepath.Join(dir, "config.toml")
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	m := NewAppModel(mgr)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	sv := m.ensureView("null")
+	sv.scroll.Append("You extract some divine bone from a huskarl.")
+	sv.scroll.Append("Just another line.")
+	sv.scroll.Append("You extract some divine bone from a pikeman.")
+
+	// Open search via Ctrl+F
+	m.Update(tea.KeyPressMsg{Code: 'f', Mod: tea.ModCtrl})
+	if !m.searchMode {
+		t.Fatalf("expected searchMode=true after Ctrl+F")
+	}
+
+	// Type "divine"
+	for _, r := range "divine" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	cur, tot, errMsg := sv.scroll.SearchStatus()
+	if errMsg != "" || cur != 2 || tot != 2 {
+		t.Fatalf("expected 2/2 search matches, got cur=%d tot=%d err=%q", cur, tot, errMsg)
+	}
+	if !strings.Contains(m.renderSearchBar(), "2/2") {
+		t.Fatalf("expected search bar to show 2/2, got %q", m.renderSearchBar())
+	}
+
+	// Enter steps to previous match (1/2)
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	cur, tot, _ = sv.scroll.SearchStatus()
+	if cur != 1 || tot != 2 {
+		t.Fatalf("expected 1/2 after Enter, got %d/%d", cur, tot)
+	}
+
+	// Esc closes search mode and clears highlights
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.searchMode {
+		t.Fatalf("expected searchMode=false after Esc")
+	}
+	if _, tot, _ := sv.scroll.SearchStatus(); tot != 0 {
+		t.Fatalf("expected search cleared after Esc, got tot=%d", tot)
+	}
+}

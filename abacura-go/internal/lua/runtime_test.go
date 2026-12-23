@@ -351,3 +351,54 @@ func TestLuaQueueWaitForOptionAndValidation(t *testing.T) {
 		t.Fatalf("expected invalid wait_for regex to error in Lua")
 	}
 }
+
+func TestLuaSymlinkHotReloadIncludingUnderscoreScript(t *testing.T) {
+	realDir := filepath.Join(t.TempDir(), "real-scripts")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(t.TempDir(), "scripts-link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+
+	realFile := filepath.Join(realDir, "_pif_test.lua")
+	linkFile := filepath.Join(linkDir, "_pif_test.lua")
+	if err := os.WriteFile(realFile, []byte(`_G.ver = 1`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newFakeHost()
+	rt := NewRuntime(h)
+	defer rt.Close()
+
+	// Load via the symlink path, then watch via the symlink directory.
+	if err := rt.LoadFile(linkFile); err != nil {
+		t.Fatalf("LoadFile via symlink: %v", err)
+	}
+	reloaded := make(chan string, 4)
+	if err := rt.WatchDirs([]string{linkDir}, func(path string, err error) {
+		if err == nil {
+			reloaded <- path
+		}
+	}); err != nil {
+		t.Fatalf("WatchDirs: %v", err)
+	}
+
+	// Edit the underlying real repo file directly (matching editing ~/git/abacura-scripts).
+	time.Sleep(50 * time.Millisecond)
+	if err := os.WriteFile(realFile, []byte(`_G.ver = 2`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-reloaded:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for symlinked underscore script hot-reload")
+	}
+
+	got, err := rt.Eval(`return tostring(_G.ver)`)
+	if err != nil || got != "2" {
+		t.Fatalf("expected hot-reloaded _G.ver == 2, got %q (err=%v)", got, err)
+	}
+}

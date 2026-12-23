@@ -153,6 +153,19 @@ func initSchema(db *sql.DB) error {
 			status    TEXT NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_ai_audit_session_ts ON ai_audit(session, ts_ns DESC);`,
+		`CREATE TABLE IF NOT EXISTS zone_telemetry (
+			character    TEXT NOT NULL,
+			area         TEXT NOT NULL,
+			day          TEXT NOT NULL,
+			duration_sec REAL NOT NULL DEFAULT 0,
+			xp_gained    INTEGER NOT NULL DEFAULT 0,
+			gold_gained  INTEGER NOT NULL DEFAULT 0,
+			kills        INTEGER NOT NULL DEFAULT 0,
+			deaths       INTEGER NOT NULL DEFAULT 0,
+			updated_ns   INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (character, area, day)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_zone_telemetry_char ON zone_telemetry(character, updated_ns DESC);`,
 	}
 
 	for _, stmt := range stmts {
@@ -408,4 +421,94 @@ func (s *Store) GetKV(scope, key string) (string, bool, error) {
 		return "", false, err
 	}
 	return val, true, nil
+}
+
+// ZoneTelemetryDelta represents an incremental slice of gameplay telemetry for one character in one area.
+type ZoneTelemetryDelta struct {
+	Character   string
+	Area        string
+	Day         string // YYYY-MM-DD (defaults to today if empty)
+	DurationSec float64
+	XPGained    int64
+	GoldGained  int64
+	Kills       int64
+	Deaths      int64
+}
+
+// ZoneTelemetryRow is an aggregated per-(character, area) telemetry benchmark row.
+type ZoneTelemetryRow struct {
+	Character   string  `json:"character"`
+	Area        string  `json:"area"`
+	DurationSec float64 `json:"duration_sec"`
+	XPGained    int64   `json:"xp_gained"`
+	GoldGained  int64   `json:"gold_gained"`
+	Kills       int64   `json:"kills"`
+	Deaths      int64   `json:"deaths"`
+}
+
+// RecordZoneTelemetry atomically accumulates a telemetry delta into zone_telemetry.
+func (s *Store) RecordZoneTelemetry(d ZoneTelemetryDelta) error {
+	if s == nil || strings.TrimSpace(d.Character) == "" || strings.TrimSpace(d.Area) == "" {
+		return nil
+	}
+	if d.DurationSec <= 0 && d.XPGained <= 0 && d.GoldGained <= 0 && d.Kills <= 0 && d.Deaths <= 0 {
+		return nil
+	}
+	day := d.Day
+	if day == "" {
+		day = time.Now().Format("2006-01-02")
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO zone_telemetry(character, area, day, duration_sec, xp_gained, gold_gained, kills, deaths, updated_ns)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(character, area, day) DO UPDATE SET
+			duration_sec = duration_sec + excluded.duration_sec,
+			xp_gained    = xp_gained + excluded.xp_gained,
+			gold_gained  = gold_gained + excluded.gold_gained,
+			kills        = kills + excluded.kills,
+			deaths       = deaths + excluded.deaths,
+			updated_ns   = excluded.updated_ns
+	`, d.Character, d.Area, day, d.DurationSec, d.XPGained, d.GoldGained, d.Kills, d.Deaths, time.Now().UnixNano())
+	return err
+}
+
+// QueryZoneTelemetry returns aggregated per-(character, area) telemetry rows.
+// Pass character="" for all characters, daysBack=0 for all time (or 1 for today only).
+func (s *Store) QueryZoneTelemetry(character string, daysBack int) ([]ZoneTelemetryRow, error) {
+	if s == nil {
+		return nil, nil
+	}
+	var where []string
+	var args []any
+	if strings.TrimSpace(character) != "" {
+		where = append(where, "LOWER(character) = LOWER(?)")
+		args = append(args, strings.TrimSpace(character))
+	}
+	if daysBack > 0 {
+		cutoff := time.Now().AddDate(0, 0, -(daysBack - 1)).Format("2006-01-02")
+		where = append(where, "day >= ?")
+		args = append(args, cutoff)
+	}
+	q := `SELECT character, area, SUM(duration_sec), SUM(xp_gained), SUM(gold_gained), SUM(kills), SUM(deaths)
+	      FROM zone_telemetry`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += ` GROUP BY character, area ORDER BY SUM(xp_gained) DESC, SUM(duration_sec) DESC`
+
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []ZoneTelemetryRow
+	for rows.Next() {
+		var r ZoneTelemetryRow
+		if err := rows.Scan(&r.Character, &r.Area, &r.DurationSec, &r.XPGained, &r.GoldGained, &r.Kills, &r.Deaths); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

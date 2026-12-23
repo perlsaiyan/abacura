@@ -110,8 +110,9 @@ type Session struct {
 	Queue    *automation.TaskQueue
 	GMCP     *protocol.GMCPHandler
 	MSDP     *protocol.MSDPHandler
-	Lua      *lua.Runtime
-	Perf     *perf.SessionMetrics
+	Lua       *lua.Runtime
+	Perf      *perf.SessionMetrics
+	Telemetry *ZoneTelemetryTracker
 
 	mu           sync.RWMutex
 	connected    bool
@@ -325,6 +326,7 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 	s.Queue.SetQueueCheck("nco", func() bool { return !s.Vitals().InCombat })
 	s.Queue.SetQueueCheck("combat", func() bool { return s.Vitals().InCombat })
 	s.Perf = m.Perf.Session(name)
+	s.Telemetry = NewZoneTelemetryTracker(m.Store)
 	s.Queue.SetMetricsHooks(s.Perf.RecordQueueDispatch, s.Perf.RecordQueueFlush, s.Perf.RecordQueueExpire)
 	s.Queue.SetServerQueueFunc(func() int {
 		return s.serverQueueDepth()
@@ -346,6 +348,9 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 			}
 			if msg.Package == "Char.Name" || msg.Package == "Char.Base" || msg.Package == "Char.Vitals" {
 				s.checkCharChanged()
+			}
+			if s.Telemetry != nil && (strings.HasPrefix(msg.Package, "Char.") || msg.Package == "Room.Info") {
+				s.Telemetry.OnVitals(s.Vitals(), time.Now())
 			}
 			s.dispatchEvent("gmcp", map[string]any{"package": msg.Package, "value": msg.Value})
 			s.dispatchEvent("gmcp."+msg.Package, msg.Value)
@@ -404,6 +409,9 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 		switch strings.ToUpper(msg.Variable) {
 		case "SERVER_TIME", "UPTIME", "WORLD_TIME":
 			return
+		}
+		if s.Telemetry != nil {
+			s.Telemetry.OnVitals(s.Vitals(), time.Now())
 		}
 		if m.Store != nil {
 			raw := fmt.Sprintf("!MSDP_%s=%v", msg.Variable, msg.Value)
@@ -734,6 +742,9 @@ func (s *Session) Disconnect() {
 	if client != nil {
 		_ = client.Close()
 	}
+	if s.Telemetry != nil {
+		s.Telemetry.Flush(time.Now())
+	}
 }
 
 // Close shuts down the session cleanly.
@@ -838,6 +849,9 @@ func (s *Session) processIncomingLine(raw, stripped string, isPrompt bool) {
 	}
 
 	now := time.Now()
+	if s.Telemetry != nil {
+		s.Telemetry.OnLine(ctx.Stripped, now)
+	}
 	if !ctx.Gag {
 		s.appendScrollback(OutputLine{
 			Timestamp: now,
@@ -1662,6 +1676,32 @@ func (s *Session) registerBuiltinCommands() {
 	})
 
 	s.Commands.Register(&automation.Command{
+		Name:        "stats",
+		Description: "Cross-zone XP/hr, Gold/hr & kill telemetry: #stats [live|today|all|<char>|reset]",
+		Handler: func(args string) error {
+			if s.Telemetry == nil {
+				s.OutputClient("# [stats] Telemetry unavailable.")
+				return nil
+			}
+			s.OutputClient(s.Telemetry.FormatReport(args))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "bench",
+		Description: "Alias for #stats: #bench [live|today|all|<char>|reset]",
+		Handler: func(args string) error {
+			if s.Telemetry == nil {
+				s.OutputClient("# [stats] Telemetry unavailable.")
+				return nil
+			}
+			s.OutputClient(s.Telemetry.FormatReport(args))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
 		Name:        "reload",
 		Description: "Hot-reload config and Lua scripts",
 		Handler: func(args string) error {
@@ -1672,6 +1712,14 @@ func (s *Session) registerBuiltinCommands() {
 			for _, err := range errs {
 				s.OutputClient(fmt.Sprintf("# Lua reload error: %v", err))
 			}
+			// Re-arm symlink-aware fsnotify watchers in case script_dirs were re-linked or added.
+			_ = s.Lua.WatchDirs(s.Manager.Config.Global.ScriptDirs, func(path string, err error) {
+				if err != nil {
+					s.OutputClient(fmt.Sprintf("[lua hot-reload error] %s: %v", path, err))
+				} else {
+					s.OutputClient(fmt.Sprintf("[lua] hot-reloaded %s", path))
+				}
+			})
 			s.OutputClient(fmt.Sprintf("# Reloaded config and %d Lua script(s).", len(reloaded)))
 			return nil
 		},

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
@@ -21,6 +22,12 @@ type ScrollView struct {
 	width         int
 	height        int
 	offsetFromEnd int // 0 == pinned to bottom
+
+	searchQuery   string
+	searchRe      *regexp.Regexp
+	searchErr     string
+	searchMatches []int // chronological entry indices matching searchRe
+	searchCursor  int   // index into searchMatches (-1 when none)
 }
 
 func NewScrollView(maxEntries int) *ScrollView {
@@ -73,6 +80,24 @@ func (sv *ScrollView) appendOne(raw string) {
 		drop := len(sv.entries) - sv.maxEntries
 		copy(sv.entries, sv.entries[drop:])
 		sv.entries = sv.entries[:sv.maxEntries]
+		if len(sv.searchMatches) > 0 {
+			kept := sv.searchMatches[:0]
+			for _, idx := range sv.searchMatches {
+				if idx >= drop {
+					kept = append(kept, idx-drop)
+				}
+			}
+			sv.searchMatches = kept
+			if sv.searchCursor >= len(sv.searchMatches) {
+				sv.searchCursor = len(sv.searchMatches) - 1
+			}
+		}
+	}
+	if sv.searchRe != nil && sv.searchRe.MatchString(ansi.Strip(raw)) {
+		sv.searchMatches = append(sv.searchMatches, len(sv.entries)-1)
+		if sv.searchCursor < 0 {
+			sv.searchCursor = len(sv.searchMatches) - 1
+		}
 	}
 }
 
@@ -109,6 +134,133 @@ func (sv *ScrollView) PageUp()   { sv.ScrollUp(max(1, sv.height-2)) }
 func (sv *ScrollView) PageDown() { sv.ScrollDown(max(1, sv.height-2)) }
 func (sv *ScrollView) GotoBottom() {
 	sv.offsetFromEnd = 0
+}
+
+// SetSearch filters scrollback by case-insensitive substring or `/regex/` (when wrapped in slashes),
+// jumping immediately to the most recent match.
+func (sv *ScrollView) SetSearch(query string) (int, string) {
+	sv.searchQuery = query
+	sv.searchErr = ""
+	sv.searchMatches = nil
+	sv.searchCursor = -1
+	sv.searchRe = nil
+
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return 0, ""
+	}
+	var pat string
+	if len(q) >= 2 && strings.HasPrefix(q, "/") && strings.HasSuffix(q, "/") {
+		pat = "(?i)" + q[1:len(q)-1]
+	} else {
+		pat = "(?i)" + regexp.QuoteMeta(q)
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		sv.searchErr = err.Error()
+		return 0, sv.searchErr
+	}
+	sv.searchRe = re
+	for i := range sv.entries {
+		if re.MatchString(ansi.Strip(sv.entries[i].raw)) {
+			sv.searchMatches = append(sv.searchMatches, i)
+		}
+	}
+	if len(sv.searchMatches) > 0 {
+		sv.searchCursor = len(sv.searchMatches) - 1
+		sv.scrollToEntry(sv.searchMatches[sv.searchCursor])
+	}
+	return len(sv.searchMatches), ""
+}
+
+// ClearSearch clears active search highlights without resetting the current scroll position.
+func (sv *ScrollView) ClearSearch() {
+	sv.searchQuery = ""
+	sv.searchRe = nil
+	sv.searchErr = ""
+	sv.searchMatches = nil
+	sv.searchCursor = -1
+}
+
+// PrevMatch jumps upward (older in scrollback) to the previous matching line, wrapping around.
+func (sv *ScrollView) PrevMatch() bool {
+	if len(sv.searchMatches) == 0 {
+		return false
+	}
+	if sv.searchCursor <= 0 {
+		sv.searchCursor = len(sv.searchMatches) - 1
+	} else {
+		sv.searchCursor--
+	}
+	sv.scrollToEntry(sv.searchMatches[sv.searchCursor])
+	return true
+}
+
+// NextMatch jumps downward (newer in scrollback) to the next matching line, wrapping around.
+func (sv *ScrollView) NextMatch() bool {
+	if len(sv.searchMatches) == 0 {
+		return false
+	}
+	sv.searchCursor = (sv.searchCursor + 1) % len(sv.searchMatches)
+	sv.scrollToEntry(sv.searchMatches[sv.searchCursor])
+	return true
+}
+
+// SearchStatus returns (1-based current match, total matches, regex error).
+func (sv *ScrollView) SearchStatus() (current, total int, errMsg string) {
+	total = len(sv.searchMatches)
+	if total > 0 && sv.searchCursor >= 0 && sv.searchCursor < total {
+		current = sv.searchCursor + 1
+	}
+	return current, total, sv.searchErr
+}
+
+// SearchQuery returns the active search query string.
+func (sv *ScrollView) SearchQuery() string { return sv.searchQuery }
+
+func (sv *ScrollView) scrollToEntry(entryIdx int) {
+	if entryIdx < 0 || entryIdx >= len(sv.entries) || sv.height <= 0 {
+		return
+	}
+	rowsBelow := 0
+	for i := entryIdx + 1; i < len(sv.entries); i++ {
+		sv.ensureWrapped(&sv.entries[i])
+		rowsBelow += len(sv.entries[i].visualRows)
+	}
+	sv.ensureWrapped(&sv.entries[entryIdx])
+	targetOff := rowsBelow - sv.height/2
+	if targetOff < 0 {
+		targetOff = 0
+	}
+	maxOff := sv.maxOffset()
+	if targetOff > maxOff {
+		targetOff = maxOff
+	}
+	sv.offsetFromEnd = targetOff
+}
+
+func highlightSearchRow(row string, re *regexp.Regexp, active bool) string {
+	plain := ansi.Strip(row)
+	locs := re.FindAllStringIndex(plain, -1)
+	if len(locs) == 0 {
+		return row
+	}
+	openSeq := "\x1b[30;48;5;222m" // soft amber highlight for non-active matches
+	if active {
+		openSeq = "\x1b[1;30;43m" // bold black-on-yellow for current focused match
+	}
+	var b strings.Builder
+	b.Grow(len(plain) + len(locs)*20)
+	prev := 0
+	for _, loc := range locs {
+		b.WriteString(plain[prev:loc[0]])
+		b.WriteString(openSeq)
+		b.WriteString(plain[loc[0]:loc[1]])
+		b.WriteString("\x1b[0m")
+		prev = loc[1]
+	}
+	b.WriteString(plain[prev:])
+	return b.String()
 }
 func (sv *ScrollView) GotoTop() {
 	sv.offsetFromEnd = sv.maxOffset()
@@ -311,6 +463,11 @@ func (sv *ScrollView) View() string {
 	skip := sv.offsetFromEnd
 	collected := make([]string, 0, need)
 
+	activeMatchEntry := -1
+	if sv.searchRe != nil && sv.searchCursor >= 0 && sv.searchCursor < len(sv.searchMatches) {
+		activeMatchEntry = sv.searchMatches[sv.searchCursor]
+	}
+
 	for i := len(sv.entries) - 1; i >= 0 && len(collected) < need; i-- {
 		sv.ensureWrapped(&sv.entries[i])
 		rows := sv.entries[i].visualRows
@@ -321,7 +478,11 @@ func (sv *ScrollView) View() string {
 		end := len(rows) - skip
 		skip = 0
 		for j := end - 1; j >= 0 && len(collected) < need; j-- {
-			collected = append(collected, rows[j])
+			row := rows[j]
+			if sv.searchRe != nil {
+				row = highlightSearchRow(row, sv.searchRe, i == activeMatchEntry)
+			}
+			collected = append(collected, row)
 		}
 	}
 

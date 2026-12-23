@@ -163,10 +163,24 @@ func (rt *Runtime) Close() {
 	rt.mu.Unlock()
 }
 
+// canonicalScriptPath resolves path to its absolute, symlink-evaluated canonical path
+// so symlinked script directories (e.g. ~/.config/abacura/scripts -> ~/git/abacura-scripts)
+// match consistently across LoadFile, ReloadAll, and fsnotify events.
+func canonicalScriptPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	return abs, nil
+}
+
 // LoadFile loads (or hot-reloads) a Lua script file, unregistering any previous
 // triggers/aliases/commands/tickers/events owned by that file first.
 func (rt *Runtime) LoadFile(path string) error {
-	absPath, err := filepath.Abs(path)
+	absPath, err := canonicalScriptPath(path)
 	if err != nil {
 		return err
 	}
@@ -276,19 +290,26 @@ func (rt *Runtime) ReloadAll(force bool) (reloaded []string, errs []error) {
 	return reloaded, errs
 }
 
-// WatchDirs watches directories with fsnotify and automatically hot-reloads modified .lua files.
+// WatchDirs watches directories with fsnotify (resolving symlinks) and automatically
+// hot-reloads modified .lua files. Safe to call again on `#reload` to re-arm watches.
 func (rt *Runtime) WatchDirs(dirs []string, onReload func(path string, err error)) error {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
 		return err
 	}
+	seen := make(map[string]bool)
 	added := 0
 	for _, d := range dirs {
 		if d == "" {
 			continue
 		}
-		if info, err := os.Stat(d); err == nil && info.IsDir() {
-			if err := w.Add(d); err == nil {
+		target, err := canonicalScriptPath(d)
+		if err != nil || seen[target] {
+			continue
+		}
+		if info, err := os.Stat(target); err == nil && info.IsDir() {
+			if err := w.Add(target); err == nil {
+				seen[target] = true
 				added++
 			}
 		}
@@ -300,6 +321,12 @@ func (rt *Runtime) WatchDirs(dirs []string, onReload func(path string, err error
 
 	stop := make(chan struct{})
 	rt.mu.Lock()
+	if rt.watchStop != nil {
+		close(rt.watchStop)
+	}
+	if rt.watcher != nil {
+		_ = rt.watcher.Close()
+	}
 	rt.watcher = w
 	rt.watchStop = stop
 	rt.mu.Unlock()
@@ -318,31 +345,35 @@ func (rt *Runtime) WatchDirs(dirs []string, onReload func(path string, err error
 				if !strings.HasSuffix(ev.Name, ".lua") {
 					continue
 				}
-				if ev.Op&(fsnotify.Write|fsnotify.Create) == 0 {
+				if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) == 0 {
 					continue
 				}
-				base := filepath.Base(ev.Name)
+				// Skip deletes or mid-rename transient events where the file doesn't exist yet.
+				if _, statErr := os.Stat(ev.Name); statErr != nil {
+					continue
+				}
+				canon, err := canonicalScriptPath(ev.Name)
+				if err != nil {
+					continue
+				}
+				base := filepath.Base(canon)
 				if strings.HasPrefix(base, "_") {
 					// Underscore-prefixed scripts are opt-in per-session; only hot-reload if this session loaded it.
-					abs, err := filepath.Abs(ev.Name)
-					if err != nil {
-						continue
-					}
 					rt.mu.Lock()
-					_, loaded := rt.loadedFiles[abs]
+					_, loaded := rt.loadedFiles[canon]
 					rt.mu.Unlock()
 					if !loaded {
 						continue
 					}
 				}
 				now := time.Now()
-				if prev, ok := lastEvent[ev.Name]; ok && now.Sub(prev) < 150*time.Millisecond {
+				if prev, ok := lastEvent[canon]; ok && now.Sub(prev) < 150*time.Millisecond {
 					continue
 				}
-				lastEvent[ev.Name] = now
-				err := rt.LoadFile(ev.Name)
+				lastEvent[canon] = now
+				err = rt.LoadFile(canon)
 				if onReload != nil {
-					onReload(ev.Name, err)
+					onReload(canon, err)
 				}
 			case _, ok := <-w.Errors:
 				if !ok {

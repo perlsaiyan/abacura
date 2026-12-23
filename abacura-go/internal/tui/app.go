@@ -158,8 +158,10 @@ type AppModel struct {
 	// Interactive Tab autocomplete + clickable tab bar + direct AI input mode.
 	tabMatches []string
 	tabIdx     int
-	tabBoxes   []tabHitBox
-	aiInput    bool
+	tabBoxes    []tabHitBox
+	aiInput     bool
+	searchMode  bool
+	searchInput textinput.Model
 
 	views      map[string]*sessionView
 	input      textinput.Model
@@ -181,6 +183,10 @@ func NewAppModelWithBackend(backend Backend) *AppModel {
 		ti.Placeholder = "Type command or #help (F9 Setup | F5 AI | F6 Split | F8 Map | Ctrl+X AI Kill | Ctrl+C Quit)"
 	}
 	ti.Focus()
+
+	si := textinput.New()
+	si.Prompt = "Search ❯ "
+	si.Placeholder = "substring or /regex/ (Enter/Up:Prev  Down:Next  Esc:Close)"
 
 	cfg := backend.Config()
 	initThemeName := "mocha"
@@ -213,6 +219,7 @@ func NewAppModelWithBackend(backend Backend) *AppModel {
 		gfxProtocol:      graphics.DetectProtocol(gfxPref),
 		views:            make(map[string]*sessionView),
 		input:            ti,
+		searchInput:      si,
 	}
 
 	m.loadLayout()
@@ -805,6 +812,30 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// Interactive Ctrl+F scrollback search mode!
+	if m.searchMode {
+		sv := m.ensureView(m.activeSession)
+		switch key {
+		case "esc", "ctrl+f":
+			m.searchMode = false
+			m.searchInput.Blur()
+			m.input.Focus()
+			sv.scroll.ClearSearch()
+			m.relayout()
+			return m, nil
+		case "enter", "up", "ctrl+p":
+			sv.scroll.PrevMatch()
+			return m, nil
+		case "down", "ctrl+n", "shift+tab":
+			sv.scroll.NextMatch()
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.searchInput, cmd = m.searchInput.Update(msg)
+		sv.scroll.SetSearch(m.searchInput.Value())
+		return m, cmd
+	}
+
 	// Reset Tab completion cycle on any non-Tab keypress.
 	if key != "tab" {
 		m.tabMatches = nil
@@ -812,6 +843,18 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch key {
+	case "ctrl+f":
+		m.searchMode = true
+		m.input.Blur()
+		m.searchInput.Focus()
+		sv := m.ensureView(m.activeSession)
+		if q := sv.scroll.SearchQuery(); q != "" {
+			m.searchInput.SetValue(q)
+			m.searchInput.CursorEnd()
+		}
+		sv.scroll.SetSearch(m.searchInput.Value())
+		m.relayout()
+		return m, nil
 	case "tab":
 		if len(m.tabMatches) == 0 {
 			m.tabMatches = m.backend.CompleteInput(m.activeSession, m.input.Value())
@@ -1129,6 +1172,13 @@ func (m *AppModel) sidebarWidths() (leftW, rightW, aiW int) {
 	return leftW, rightW, aiW
 }
 
+func (m *AppModel) searchHeight() int {
+	if m.searchMode {
+		return 1
+	}
+	return 0
+}
+
 func (m *AppModel) confirmHeight() int {
 	if len(m.pendingAI) > 0 {
 		return 1
@@ -1161,13 +1211,12 @@ func (m *AppModel) relayout() {
 	centerW := max(20, m.width-leftW-rightW-aiW)
 
 	commsH := m.commsHeight()
-	confirmH := 0
-	if len(m.pendingAI) > 0 {
-		confirmH = 1
-	}
-	bodyH := max(5, m.height-1-commsH-confirmH-1-2)
+	confirmH := m.confirmHeight()
+	searchH := m.searchHeight()
+	bodyH := max(5, m.height-1-commsH-confirmH-searchH-1-2)
 
 	m.input.SetWidth(max(10, m.width-6))
+	m.searchInput.SetWidth(max(10, m.width-42))
 
 	if sv := m.ensureView(m.activeSession); sv != nil && commsH > 0 {
 		sv.unreadComms = 0
@@ -1234,11 +1283,9 @@ func (m *AppModel) View() tea.View {
 	leftW, rightW, aiW := m.sidebarWidths()
 	centerW := max(20, m.width-leftW-rightW-aiW)
 	commsH := m.commsHeight()
-	confirmH := 0
-	if len(m.pendingAI) > 0 {
-		confirmH = 1
-	}
-	bodyH := max(5, m.height-1-commsH-confirmH-1-2)
+	confirmH := m.confirmHeight()
+	searchH := m.searchHeight()
+	bodyH := max(5, m.height-1-commsH-confirmH-searchH-1-2)
 
 	var sections []string
 	sections = append(sections, m.renderTabBar())
@@ -1287,6 +1334,9 @@ func (m *AppModel) View() tea.View {
 	if len(m.pendingAI) > 0 {
 		sections = append(sections, m.renderConfirmBar())
 	}
+	if m.searchMode {
+		sections = append(sections, m.renderSearchBar())
+	}
 	sections = append(sections, m.renderStatusBar())
 	sections = append(sections, m.styles.InputBox.Width(m.width).MaxHeight(2).Render(m.input.View()))
 
@@ -1327,6 +1377,31 @@ func (m *AppModel) View() tea.View {
 		v.Images = viewImages
 	}
 	return v
+}
+
+func (m *AppModel) renderSearchBar() string {
+	sv := m.ensureView(m.activeSession)
+	cur, tot, errMsg := sv.scroll.SearchStatus()
+	var status string
+	if errMsg != "" {
+		status = m.styles.CombatBadge.Render("invalid regex")
+	} else if strings.TrimSpace(m.searchInput.Value()) == "" {
+		status = m.styles.Muted.Render("Enter/Up:Prev  Down:Next  Esc:Close")
+	} else if tot == 0 {
+		status = m.styles.CombatBadge.Render("0 matches")
+	} else {
+		status = m.styles.Connected.Render(fmt.Sprintf("%d/%d", cur, tot)) + " " + m.styles.Muted.Render("Enter:Prev Down:Next Esc:Close")
+	}
+	left := m.searchInput.View()
+	innerW := max(10, m.width-2)
+	gap := innerW - lipgloss.Width(left) - lipgloss.Width(status)
+	var line string
+	if gap >= 1 {
+		line = left + strings.Repeat(" ", gap) + status
+	} else {
+		line = left + " " + status
+	}
+	return m.styles.StatusBar.Width(m.width).MaxWidth(m.width).MaxHeight(1).Render(line)
 }
 
 func (m *AppModel) renderConfirmBar() string {
