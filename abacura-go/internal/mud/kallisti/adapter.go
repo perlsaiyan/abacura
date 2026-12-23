@@ -1983,7 +1983,16 @@ func (a *Adapter) RenderRightPanel(width int) string {
 	var b strings.Builder
 
 	b.WriteString(titleStyle.Render("Combat") + "\n")
-	fmt.Fprintf(&b, "%s  %s %d\n", valStyle.Render(trimLen(st.Position, 12)), keyStyle.Render("Align:"), st.Alignment)
+	posLine := trimLen(st.Position, 10)
+	if st.Stance != "" {
+		stTag := trimLen(st.Stance, 10)
+		if strings.EqualFold(st.Stance, "aggressive") {
+			posLine += " " + warnStyle.Render("["+stTag+"]")
+		} else {
+			posLine += " " + keyStyle.Render("["+stTag+"]")
+		}
+	}
+	fmt.Fprintf(&b, "%s %s%d\n", valStyle.Render(posLine), keyStyle.Render("Aln:"), st.Alignment)
 	fmt.Fprintf(&b, "%s%d %s%d %s%d\n",
 		keyStyle.Render("AC:"), st.AC, keyStyle.Render("Dam:"), st.Damroll, keyStyle.Render("Hit:"), st.Hitroll)
 	if st.Wield != "" {
