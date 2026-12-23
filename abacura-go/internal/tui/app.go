@@ -1605,11 +1605,40 @@ func (m *AppModel) renderRightSidebar(width, height int) string {
 				fmt.Fprintf(&b, "... +%d more\n", len(sv.queue.Tasks)-6)
 				break
 			}
-			fmt.Fprintf(&b, "[%-5s] %s\n", truncate(t.Queue, 5), truncate(t.Cmd, max(4, innerW-8)))
+			fmt.Fprintf(&b, "%s %s\n", queueBadge(t.Queue), truncate(t.Cmd, max(4, innerW-2)))
 		}
 	}
 
 	return box.Render(b.String())
+}
+
+var (
+	qBadgeUrgent = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#f7768e"))
+	qBadgeHeal   = lipgloss.NewStyle().Foreground(lipgloss.Color("#9ece6a"))
+	qBadgeCombat = lipgloss.NewStyle().Foreground(lipgloss.Color("#f7768e"))
+	qBadgeSwap   = lipgloss.NewStyle().Foreground(lipgloss.Color("#e0af68"))
+	qBadgeMove   = lipgloss.NewStyle().Foreground(lipgloss.Color("#7dcfff"))
+	qBadgeNco    = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7"))
+	qBadgeAny    = lipgloss.NewStyle().Foreground(lipgloss.Color("#565f89"))
+)
+
+func queueBadge(q string) string {
+	switch strings.ToLower(strings.TrimSpace(q)) {
+	case "priority", "urgent", "emerg":
+		return qBadgeUrgent.Render("!")
+	case "heal":
+		return qBadgeHeal.Render("♥")
+	case "combat", "fight", "atk":
+		return qBadgeCombat.Render("⚔")
+	case "swap", "gear", "eq":
+		return qBadgeSwap.Render("⇄")
+	case "move", "walk", "travel":
+		return qBadgeMove.Render("»")
+	case "nco", "craft", "buff":
+		return qBadgeNco.Render("⚙")
+	default:
+		return qBadgeAny.Render("·")
+	}
 }
 
 func (m *AppModel) renderAIDrawer(width, height int) string {
