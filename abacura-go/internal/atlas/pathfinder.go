@@ -154,6 +154,10 @@ func (w *World) FindNearest(startVnum string, goalVnums map[string]struct{}, max
 	var results []*TravelPath
 	visited := 0
 
+	isImm := opts.CharLevel >= 200
+	allowLocked := opts.AllowLocked || isImm
+	allowDT := opts.AllowDeathtrap || isImm
+
 	for frontier.Len() > 0 && visited < maxNodes {
 		cur := heap.Pop(frontier).(pqItem)
 		if cur.gCost > bestCost[cur.vnum] {
@@ -185,7 +189,7 @@ func (w *World) FindNearest(startVnum string, goalVnums map[string]struct{}, max
 				}
 			}
 			if curRoom != nil {
-				if !opts.AllowDeathtrap && curRoom.Deathtrap {
+				if !allowDT && curRoom.Deathtrap {
 					continue
 				}
 				if ts, ok := w.terrains[curRoom.Terrain]; ok && ts.Impassable {
@@ -203,13 +207,13 @@ func (w *World) FindNearest(startVnum string, goalVnums map[string]struct{}, max
 			if ex.ToVnum == "" {
 				return
 			}
-			if !opts.AllowLocked && ex.Locks {
+			if !allowLocked && ex.Locks {
 				return
 			}
-			if !opts.AllowDeathtrap && ex.Deathtrap {
+			if !allowDT && ex.Deathtrap {
 				return
 			}
-			if opts.CharLevel > 0 && opts.CharLevel < 200 {
+			if opts.CharLevel > 0 && !isImm {
 				if ex.MinLevel > 0 && opts.CharLevel < ex.MinLevel {
 					return
 				}
@@ -222,7 +226,7 @@ func (w *World) FindNearest(startVnum string, goalVnums map[string]struct{}, max
 				return
 			}
 			if toRoom != nil {
-				if !opts.AllowDeathtrap && toRoom.Deathtrap {
+				if !allowDT && toRoom.Deathtrap {
 					return
 				}
 				if ts, ok := w.terrains[toRoom.Terrain]; ok && ts.Impassable {

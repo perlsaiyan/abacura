@@ -3,7 +3,9 @@ package telnet
 import (
 	"bytes"
 	"compress/zlib"
+	"net"
 	"testing"
+	"time"
 )
 
 func TestParserChunkedAndBareSE(t *testing.T) {
@@ -128,5 +130,30 @@ func TestEchoOptionNoOscillationLoop(t *testing.T) {
 	}
 	if len(pwEvents) != 2 || !pwEvents[0] || pwEvents[1] {
 		t.Fatalf("expected exactly [true, false] password mode transitions, got %v", pwEvents)
+	}
+}
+
+func TestMSPOptionNegotiation(t *testing.T) {
+	srvConn, cliConn := net.Pipe()
+	defer srvConn.Close()
+	defer cliConn.Close()
+
+	evCh := make(chan Event, 8)
+	c := NewClient(DialConfig{Host: "127.0.0.1", Port: 4000}, evCh)
+	c.conn = cliConn
+
+	done := make(chan []byte, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_ = srvConn.SetReadDeadline(time.Now().Add(time.Second))
+		n, _ := srvConn.Read(buf)
+		done <- buf[:n]
+	}()
+
+	c.handleOption(WILL, OptMSP)
+	got := <-done
+	want := []byte{IAC, DO, OptMSP}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("MSP reply = %v, want %v (IAC DO MSP=90)", got, want)
 	}
 }

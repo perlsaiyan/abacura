@@ -1833,10 +1833,25 @@ func renderGauge(label string, cur, maxVal, barWidth int, hex string) string {
 		pct = 1
 	}
 	w := max(6, barWidth-12)
-	filled := int(pct * float64(w))
-	bar := lipgloss.NewStyle().Foreground(lipgloss.Color(hex)).Render(strings.Repeat("█", filled)) +
-		lipgloss.NewStyle().Foreground(lipgloss.Color("#3b4261")).Render(strings.Repeat("░", w-filled))
-	return fmt.Sprintf("%s %s %d%%", label, bar, int(pct*100))
+	fracBlocks := []rune{' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'}
+	exact := pct * float64(w)
+	full := int(exact)
+	rem := int((exact - float64(full)) * 8.0)
+	if full >= w {
+		full = w
+		rem = 0
+	}
+	var sb strings.Builder
+	sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(hex)).Render(strings.Repeat("█", full)))
+	empty := w - full
+	if rem > 0 && empty > 0 {
+		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(hex)).Render(string(fracBlocks[rem])))
+		empty--
+	}
+	if empty > 0 {
+		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#2d344e")).Render(strings.Repeat("░", empty)))
+	}
+	return fmt.Sprintf("%s %s %3d%%", label, sb.String(), int(pct*100))
 }
 
 func truncate(s string, maxLen int) string {

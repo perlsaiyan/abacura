@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -115,6 +116,27 @@ type AccountChar struct {
 	Group     string
 }
 
+// travelProgress tracks an active `#goto` / speedwalk route for sidebar progress bars & events.
+type travelProgress struct {
+	active     bool
+	destVnum   string
+	destName   string
+	totalSteps int
+	step       int
+	startedAt  time.Time
+}
+
+// sellTracker pairs optional haggle & shopkeeper tell lines with `"<keeper> now has <item>."`
+type sellTracker struct {
+	pendingHaggle int64
+	haggleAt      time.Time
+	pendingGold   int64
+	goldAt        time.Time
+	totalSells    int
+	totalGold     int64
+	totalHaggle   int64
+}
+
 // Adapter implements mud.Adapter, mud.WorldConfigurer, mud.Initializable, and mud.PanelRenderer
 // for Legends of Kallisti — completely swappable via `mud = "kallisti"` in config.
 type Adapter struct {
@@ -129,6 +151,8 @@ type Adapter struct {
 	comms          *CommsRouter
 	watcher        RoomWatcher
 	odometer       *Odometer
+	travel         travelProgress
+	sells          sellTracker
 	api            mud.SessionAPI
 	atMenu         bool
 	enteredOnce    bool
@@ -1046,6 +1070,26 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 
 		if len(fields) >= 2 && strings.EqualFold(fields[1], "go") {
 			cmds := path.Commands()
+			destName := path.Destination.Name
+			if destName == "" {
+				destName = destVnum
+			}
+			a.mu.Lock()
+			a.travel = travelProgress{
+				active:     true,
+				destVnum:   destVnum,
+				destName:   destName,
+				totalSteps: len(path.Steps),
+				step:       0,
+				startedAt:  time.Now(),
+			}
+			a.mu.Unlock()
+			api.DispatchEvent("travel.start", map[string]any{
+				"dest_vnum": destVnum,
+				"dest_name": destName,
+				"steps":     len(path.Steps),
+				"commands":  len(cmds),
+			})
 			for _, cmd := range cmds {
 				api.EnqueueTask(automation.Task{
 					Cmd:      cmd,
@@ -1060,19 +1104,34 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 	}
 	api.RegisterCommand(&automation.Command{
 		Name:        "travel",
-		Description: "Find or walk path: #travel <vnum|location> [go]",
+		Description: "Find or walk path: #travel <vnum|location> [go] | #travel stop",
 		Source:      "kallisti",
-		Handler:     travelHandler,
+		Handler: func(args string) error {
+			if strings.EqualFold(strings.TrimSpace(args), "stop") {
+				api.FlushQueue("move")
+				a.finishTravel(false, "cancelled")
+				api.OutputClient("# Travel cancelled.")
+				return nil
+			}
+			return travelHandler(args)
+		},
 	})
 	api.RegisterCommand(&automation.Command{
 		Name:        "goto",
-		Description: "Alias for #travel <vnum|location> go",
+		Description: "Alias for #travel <vnum|location> go (or `#goto stop`)",
 		Source:      "kallisti",
 		Handler: func(args string) error {
-			if strings.TrimSpace(args) == "" {
-				return fmt.Errorf("usage: #goto <vnum|location>")
+			trimmed := strings.TrimSpace(args)
+			if trimmed == "" {
+				return fmt.Errorf("usage: #goto <vnum|location> | #goto stop")
 			}
-			return travelHandler(strings.TrimSpace(args) + " go")
+			if strings.EqualFold(trimmed, "stop") {
+				api.FlushQueue("move")
+				a.finishTravel(false, "cancelled")
+				api.OutputClient("# Travel cancelled.")
+				return nil
+			}
+			return travelHandler(trimmed + " go")
 		},
 	})
 
@@ -1677,6 +1736,7 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 				a.wmap.OnRoomChange(rawVnum)
 				a.upsertRoomFromStateLocked()
 			}
+			a.advanceTravelLocked(a.state.RoomVnum)
 		}
 	}
 }
@@ -1921,7 +1981,12 @@ func (a *Adapter) OnLine(raw, stripped string) {
 	charName := strings.TrimSpace(a.state.Name)
 	api := a.api
 	a.watcher.OnLine(raw, stripped, area)
+	sellEv := a.detectSellEventLocked(stripped, time.Now())
 	a.mu.Unlock()
+
+	if api != nil && sellEv != nil {
+		api.DispatchEvent("kallisti.sell", sellEv)
+	}
 
 	if api != nil && a.comms != nil {
 		if cRaw, cStripped, msg, ok := a.comms.Route(raw, stripped, time.Now()); ok {
@@ -2148,6 +2213,7 @@ var (
 )
 
 // RenderLeftPanel renders Kallisti Character, Stats, Worth, Affects, and Group.
+// RenderLeftPanel renders Kallisti Character, Stats, TrueColor Vitals, Rebased Hero Bar, Affects, and Rich Group.
 func (a *Adapter) RenderLeftPanel(width int) string {
 	st := a.Snapshot()
 	var b strings.Builder
@@ -2172,9 +2238,15 @@ func (a *Adapter) RenderLeftPanel(width int) string {
 	}
 
 	b.WriteString("\n" + titleStyle.Render("Vitals") + "\n")
-	b.WriteString(pctGauge("HP", st.HP, st.HPMax, width-2, "#9ece6a") + "\n")
-	b.WriteString(pctGauge("MP", st.MP, st.MPMax, width-2, "#7aa2f7") + "\n")
-	b.WriteString(pctGauge("SP", st.SP, st.SPMax, width-2, "#e0af68") + "\n")
+	b.WriteString(hpGradientGauge("HP", st.HP, st.HPMax, width-2) + "\n")
+	b.WriteString(gradientGauge("MP", st.MP, st.MPMax, width-2, [3]int{99, 102, 241}, [3]int{56, 189, 248}) + "\n")
+	b.WriteString(gradientGauge("SP", st.SP, st.SPMax, width-2, [3]int{217, 119, 6}, [3]int{252, 211, 77}) + "\n")
+	if st.MountName != "" && st.MountSPMax > 0 {
+		b.WriteString(gradientGauge("MT", st.MountSP, st.MountSPMax, width-2, [3]int{16, 185, 129}, [3]int{110, 231, 183}) + "\n")
+	}
+	if showHero, earned, span := rebasedHeroProgress(st.Level, st.HeroPts, st.HeroTNL); showHero {
+		b.WriteString(gradientGauge("HR", int(earned), int(span), width-2, [3]int{168, 85, 247}, [3]int{236, 72, 153}) + "\n")
+	}
 
 	if len(st.Affects) > 0 {
 		b.WriteString("\n" + titleStyle.Render("Affects") + "\n")
@@ -2196,19 +2268,36 @@ func (a *Adapter) RenderLeftPanel(width int) string {
 		b.WriteString("\n" + titleStyle.Render(fmt.Sprintf("Group (L%d)", st.GroupLevel)) + "\n")
 		for i, gm := range st.Group {
 			if i >= 6 {
+				fmt.Fprintf(&b, "%s\n", mutedStyle.Render(fmt.Sprintf("... +%d more", len(st.Group)-6)))
 				break
 			}
-			fmt.Fprintf(&b, "%-9s %3d/%3d/%3d\n", trimLen(gm.Name, 9), gm.Health, gm.Mana, gm.Stamina)
+			b.WriteString(renderGroupMemberRow(gm, width-2) + "\n")
 		}
 	}
 
 	return b.String()
 }
 
-// RenderRightPanel renders Kallisti Combat, Equipment, and Odometer metrics.
+// RenderRightPanel renders Travel progress, Kallisti Combat, Equipment, and Odometer metrics.
 func (a *Adapter) RenderRightPanel(width int) string {
 	st := a.Snapshot()
+	a.mu.RLock()
+	tr := a.travel
+	a.mu.RUnlock()
+
 	var b strings.Builder
+
+	if tr.active && tr.totalSteps > 0 {
+		b.WriteString(titleStyle.Render("Travel") + "\n")
+		fmt.Fprintf(&b, "%s %s\n",
+			lipgloss.NewStyle().Foreground(lipgloss.Color("#22d3ee")).Render("»"),
+			valStyle.Render(trimLen(tr.destName, max(6, width-3))))
+		step := tr.step
+		if step > tr.totalSteps {
+			step = tr.totalSteps
+		}
+		b.WriteString(gradientGauge(fmt.Sprintf("%d/%d", step, tr.totalSteps), step, tr.totalSteps, width-2, [3]int{34, 211, 238}, [3]int{52, 211, 153}) + "\n\n")
+	}
 
 	b.WriteString(titleStyle.Render("Combat") + "\n")
 	posLine := trimLen(st.Position, 10)
@@ -2240,7 +2329,7 @@ func (a *Adapter) RenderRightPanel(width int) string {
 			oppLabel = fmt.Sprintf("[L%d] %s", st.OpponentLevel, st.Opponent)
 		}
 		b.WriteString(warnStyle.Render("⚔ "+trimLen(oppLabel, max(6, width-3))) + "\n")
-		b.WriteString(pctGauge("OH", st.OpponentHP, max(1, st.OpponentHPMax), width-2, "#f7768e") + "\n")
+		b.WriteString(gradientGauge("OH", st.OpponentHP, max(1, st.OpponentHPMax), width-2, [3]int{225, 29, 72}, [3]int{251, 146, 60}) + "\n")
 	}
 
 	recent := a.odometer.Recent(3)
@@ -2255,22 +2344,269 @@ func (a *Adapter) RenderRightPanel(width int) string {
 	return b.String()
 }
 
-func pctGauge(label string, cur, maxVal, width int, hex string) string {
-	if maxVal <= 0 {
-		return fmt.Sprintf("%s: --", label)
+// Exact Legends of Kallisti heroToLvl[50] table (levels 50->51 through 99->100) for rebasing Hero progress.
+var heroToLvl = [50]int64{
+	3000, 3800, 4600, 5400, 6200, 6800, 7400, 8000, 8500, 9000,
+	9500, 10000, 10500, 11000, 11500, 12000, 12500, 13000, 13500, 14000,
+	14400, 14800, 15200, 15600, 16000, 16400, 16800, 17200, 17600, 18000,
+	18400, 18800, 19200, 19600, 20000, 20400, 20800, 21200, 21600, 22000,
+	22400, 22800, 23200, 23600, 24000, 24300, 24600, 24900, 25200, 25555,
+}
+
+// rebasedHeroProgress hides the Hero bar unless level is 50..99 with positive HeroTNL (GH#83)
+// and subtracts the previous level's baseline hero points so progress spans 0%..100% cleanly (GH#99).
+func rebasedHeroProgress(level int, heroPts, heroTNL int64) (show bool, earned, span int64) {
+	if level < 50 || level >= 100 || heroTNL <= 0 {
+		return false, 0, 0
 	}
-	pct := float64(cur) / float64(maxVal)
+	idx := level - 50
+	target := heroToLvl[idx]
+	var base int64
+	if idx > 0 {
+		base = heroToLvl[idx-1]
+	}
+	span = target - base
+	if span <= 0 {
+		return false, 0, 0
+	}
+	earned = span - heroTNL
+	if earned < 0 {
+		earned = 0
+	}
+	if earned > span {
+		earned = span
+	}
+	return true, earned, span
+}
+
+func (a *Adapter) advanceTravelLocked(curVnum string) {
+	if !a.travel.active || curVnum == "" {
+		return
+	}
+	a.travel.step++
+	api := a.api
+	tr := a.travel
+	if curVnum == tr.destVnum {
+		a.travel.active = false
+		if api != nil {
+			go api.DispatchEvent("travel.done", map[string]any{
+				"dest_vnum": tr.destVnum,
+				"dest_name": tr.destName,
+				"ok":        true,
+				"steps":     tr.step,
+				"reason":    "arrived",
+			})
+		}
+		return
+	}
+	if time.Since(tr.startedAt) > 90*time.Second || tr.step > tr.totalSteps+8 {
+		a.travel.active = false
+		if api != nil {
+			go api.DispatchEvent("travel.done", map[string]any{
+				"dest_vnum": tr.destVnum,
+				"dest_name": tr.destName,
+				"ok":        false,
+				"steps":     tr.step,
+				"reason":    "timeout",
+			})
+		}
+		return
+	}
+	if api != nil {
+		go api.DispatchEvent("travel.progress", map[string]any{
+			"dest_vnum":    tr.destVnum,
+			"dest_name":    tr.destName,
+			"step":         tr.step,
+			"total":        tr.totalSteps,
+			"current_vnum": curVnum,
+		})
+	}
+}
+
+func (a *Adapter) finishTravel(ok bool, reason string) {
+	a.mu.Lock()
+	if !a.travel.active {
+		a.mu.Unlock()
+		return
+	}
+	tr := a.travel
+	a.travel.active = false
+	api := a.api
+	a.mu.Unlock()
+	if api != nil {
+		api.DispatchEvent("travel.done", map[string]any{
+			"dest_vnum": tr.destVnum,
+			"dest_name": tr.destName,
+			"ok":        ok,
+			"steps":     tr.step,
+			"reason":    reason,
+		})
+	}
+}
+
+var (
+	reHaggleIncrease = regexp.MustCompile(`^You haggle to increase the price by (\d+) coins?\.`)
+	reSellTellCoins  = regexp.MustCompile(`tells you, '.*?(\d+)\s*(?:gold\s*)?coins?`)
+	reKeeperNowHas   = regexp.MustCompile(`^(.+?) now has (.+?)\.$`)
+	reSellHoldings   = regexp.MustCompile(`^You sell your holdings of (.+?) for (\d+) coins\.$`)
+	reSellShares     = regexp.MustCompile(`^You sell (\d+) shares of (.+?) for (\d+) gold`)
+)
+
+func (a *Adapter) detectSellEventLocked(stripped string, now time.Time) map[string]any {
+	if m := reHaggleIncrease.FindStringSubmatch(stripped); m != nil {
+		if n, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+			a.sells.pendingHaggle = n
+			a.sells.haggleAt = now
+		}
+		return nil
+	}
+	if m := reSellTellCoins.FindStringSubmatch(stripped); m != nil {
+		if n, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+			a.sells.pendingGold = n
+			a.sells.goldAt = now
+		}
+		return nil
+	}
+	if m := reKeeperNowHas.FindStringSubmatch(stripped); m != nil {
+		if strings.HasPrefix(m[1], "You ") || now.Sub(a.sells.goldAt) > 3*time.Second {
+			return nil
+		}
+		gold := a.sells.pendingGold
+		var haggle int64
+		if now.Sub(a.sells.haggleAt) <= 3*time.Second {
+			haggle = a.sells.pendingHaggle
+		}
+		a.sells.pendingGold = 0
+		a.sells.pendingHaggle = 0
+		a.sells.totalSells++
+		a.sells.totalGold += gold
+		a.sells.totalHaggle += haggle
+		return map[string]any{
+			"keeper": m[1],
+			"item":   m[2],
+			"gold":   gold,
+			"haggle": haggle,
+		}
+	}
+	if m := reSellHoldings.FindStringSubmatch(stripped); m != nil {
+		gold, _ := strconv.ParseInt(m[2], 10, 64)
+		a.sells.totalSells++
+		a.sells.totalGold += gold
+		return map[string]any{"keeper": "market", "item": m[1], "gold": gold, "haggle": int64(0)}
+	}
+	if m := reSellShares.FindStringSubmatch(stripped); m != nil {
+		gold, _ := strconv.ParseInt(m[3], 10, 64)
+		a.sells.totalSells++
+		a.sells.totalGold += gold
+		return map[string]any{"keeper": "MGSE", "item": m[2], "gold": gold, "haggle": int64(0)}
+	}
+	return nil
+}
+
+// truecolorGradientBar renders a smooth 24-bit RGB interpolated fractional block progress bar.
+func truecolorGradientBar(pct float64, barW int, cStart, cEnd [3]int) string {
+	if barW < 1 {
+		barW = 1
+	}
 	if pct < 0 {
 		pct = 0
 	}
 	if pct > 1 {
 		pct = 1
 	}
-	barW := max(5, width-11)
-	filled := int(pct * float64(barW))
-	bar := lipgloss.NewStyle().Foreground(lipgloss.Color(hex)).Render(strings.Repeat("█", filled)) +
-		lipgloss.NewStyle().Foreground(lipgloss.Color("#3b4261")).Render(strings.Repeat("░", barW-filled))
-	return fmt.Sprintf("%s %s %3d%%", label, bar, int(pct*100))
+	fracBlocks := [9]rune{' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'}
+	exact := pct * float64(barW)
+	full := int(exact)
+	rem := int((exact - float64(full)) * 8.0)
+	if full >= barW {
+		full = barW
+		rem = 0
+	}
+
+	var b strings.Builder
+	b.Grow(barW * 20)
+	interp := func(pos int) (int, int, int) {
+		t := 0.0
+		if barW > 1 {
+			t = float64(pos) / float64(barW-1)
+		}
+		r := cStart[0] + int(float64(cEnd[0]-cStart[0])*t)
+		g := cStart[1] + int(float64(cEnd[1]-cStart[1])*t)
+		bl := cStart[2] + int(float64(cEnd[2]-cStart[2])*t)
+		return r, g, bl
+	}
+	for i := 0; i < full; i++ {
+		r, g, bl := interp(i)
+		fmt.Fprintf(&b, "\x1b[38;2;%d;%d;%dm█", r, g, bl)
+	}
+	empty := barW - full
+	if rem > 0 && empty > 0 {
+		r, g, bl := interp(full)
+		fmt.Fprintf(&b, "\x1b[38;2;%d;%d;%dm%c", r, g, bl, fracBlocks[rem])
+		empty--
+	}
+	if empty > 0 {
+		b.WriteString("\x1b[38;2;45;52;78m")
+		b.WriteString(strings.Repeat("░", empty))
+	}
+	b.WriteString("\x1b[0m")
+	return b.String()
+}
+
+func gradientGauge(label string, cur, maxVal, width int, cStart, cEnd [3]int) string {
+	if maxVal <= 0 {
+		return fmt.Sprintf("%s %s", keyStyle.Render(label), mutedStyle.Render("--"))
+	}
+	pct := float64(cur) / float64(maxVal)
+	barW := max(5, width-len(label)-6)
+	bar := truecolorGradientBar(pct, barW, cStart, cEnd)
+	return fmt.Sprintf("%s %s %3d%%", keyStyle.Render(label), bar, int(pct*100))
+}
+
+func hpGradientGauge(label string, cur, maxVal, width int) string {
+	pct := 1.0
+	if maxVal > 0 {
+		pct = float64(cur) / float64(maxVal)
+	}
+	switch {
+	case pct < 0.35:
+		return gradientGauge(label, cur, maxVal, width, [3]int{225, 29, 72}, [3]int{251, 113, 133})
+	case pct < 0.70:
+		return gradientGauge(label, cur, maxVal, width, [3]int{245, 158, 11}, [3]int{253, 224, 71})
+	default:
+		return gradientGauge(label, cur, maxVal, width, [3]int{45, 212, 191}, [3]int{74, 222, 128})
+	}
+}
+
+func renderGroupMemberRow(gm GroupMember, width int) string {
+	badge := "\x1b[38;2;74;222;128m●\x1b[0m"
+	if !gm.WithLeader {
+		badge = "\x1b[1;38;2;251;113;133m⚠\x1b[0m"
+	} else if gm.IsLeader {
+		badge = "\x1b[38;2;250;204;21m★\x1b[0m"
+	} else if strings.Contains(strings.ToLower(gm.Flags), "fight") {
+		badge = "\x1b[38;2;248;113;113m⚔\x1b[0m"
+	}
+
+	hpPct := float64(gm.Health) / 100.0
+	var hpStart, hpEnd [3]int
+	switch {
+	case gm.Health < 40:
+		hpStart, hpEnd = [3]int{225, 29, 72}, [3]int{251, 113, 133}
+	case gm.Health < 75:
+		hpStart, hpEnd = [3]int{245, 158, 11}, [3]int{253, 224, 71}
+	default:
+		hpStart, hpEnd = [3]int{45, 212, 191}, [3]int{74, 222, 128}
+	}
+	miniBar := truecolorGradientBar(hpPct, 5, hpStart, hpEnd)
+
+	spColor := "\x1b[38;2;148;163;184m"
+	if gm.Stamina < 50 {
+		spColor = "\x1b[38;2;251;146;60m"
+	}
+	nameW := max(5, min(8, width-15))
+	return fmt.Sprintf("%s %-*s %s %s%2ds\x1b[0m",
+		badge, nameW, trimLen(gm.Name, nameW), miniBar, spColor, gm.Stamina)
 }
 
 func parseGroupMembers(arr []any) []GroupMember {

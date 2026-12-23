@@ -111,6 +111,28 @@ func TestRenderTileImage(t *testing.T) {
 	}
 }
 
+func TestImmortalPathfindingIgnoresLevelAndLockedGates(t *testing.T) {
+	w := NewWorld("kallisti", nil)
+	w.UpsertRoom(atlasRoom("1", map[string]Exit{
+		"north": {FromVnum: "1", Direction: "north", ToVnum: "2", MaxLevel: 50, Locks: true},
+	}))
+	w.UpsertRoom(atlasRoom("2", nil))
+
+	// Mortal L99 blocked by MaxLevel:50 & Locks:true.
+	if _, ok := w.FindPath("1", "2", PathOptions{CharLevel: 99}); ok {
+		t.Fatalf("expected L99 mortal to be blocked by MaxLevel:50 + locked exit")
+	}
+	// Immortal L219 (IMM01) must path straight through!
+	p, ok := w.FindPath("1", "2", PathOptions{CharLevel: 219})
+	if !ok || len(p.Steps) != 1 {
+		t.Fatalf("expected Imm L219 path to succeed, got ok=%v path=%+v", ok, p)
+	}
+}
+
+func atlasRoom(vnum string, exits map[string]Exit) Room {
+	return Room{MUD: "kallisti", Vnum: vnum, Name: "Room " + vnum, Exits: exits}
+}
+
 func BenchmarkRenderTileImage(b *testing.B) {
 	w := buildGridWorld(30)
 	b.ResetTimer()

@@ -50,6 +50,7 @@ type SessionAPI interface {
 	RegisterCommand(cmd *automation.Command)
 	AddTrigger(t *automation.Trigger) (string, error)
 	AppendComms(raw, stripped string, silent bool)
+	DispatchEvent(eventType string, data any)
 	SetMapStyle(style atlas.MapStyle)
 	SetTileZoom(px int)
 }

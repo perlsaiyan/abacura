@@ -692,6 +692,7 @@ func (s *Session) StartConnect() {
 			s.connected = false
 			s.client = nil
 			s.mu.Unlock()
+			s.clearPasswordMode()
 
 			s.Manager.emitUI(UIEvent{
 				Kind:      UIEventStateChange,
@@ -735,6 +736,7 @@ func (s *Session) Disconnect() {
 	s.connecting = false
 	s.connected = false
 	s.mu.Unlock()
+	s.clearPasswordMode()
 
 	if cancel != nil {
 		cancel()
@@ -775,6 +777,7 @@ func (s *Session) handleTelnetEvent(ev telnet.Event) {
 		})
 
 	case telnet.EventDisconnected:
+		s.clearPasswordMode()
 		s.dispatchEvent("disconnected", map[string]any{"error": fmt.Sprint(ev.Err)})
 
 	case telnet.EventPasswordMode:
@@ -1379,6 +1382,11 @@ func (s *Session) SetTileZoom(px int) {
 		Session:  s.Name,
 		TileZoom: px,
 	})
+}
+
+// DispatchEvent forwards a structured MUD-adapter event (e.g. travel.progress, kallisti.sell) to Lua subscribers.
+func (s *Session) DispatchEvent(eventType string, data any) {
+	s.dispatchEvent(eventType, data)
 }
 
 func (s *Session) MapStyle() atlas.MapStyle {

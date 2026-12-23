@@ -624,6 +624,17 @@ func (c *Client) handleOption(cmd, opt byte) {
 			c.mu.Unlock()
 		}
 
+	case OptMSP:
+		// MUD Sound Protocol (option 90): accept server WILL MSP so !!SOUND(...) cues flow cleanly.
+		c.mu.Lock()
+		if cmd == WILL && !c.remoteOpts[OptMSP] {
+			c.remoteOpts[OptMSP] = true
+			c.mu.Unlock()
+			_ = c.WriteRaw([]byte{IAC, DO, OptMSP})
+		} else {
+			c.mu.Unlock()
+		}
+
 	case OptTTYPE:
 		c.mu.Lock()
 		if cmd == DO && !c.localOpts[OptTTYPE] {

@@ -2,20 +2,29 @@ package kallisti
 
 import (
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
 )
 
+type dispatchedEvent struct {
+	name string
+	data any
+}
+
 type testSessionAPI struct {
+	mu       sync.Mutex
 	w        *atlas.World
 	cfg      config.SessionConfig
 	triggers *automation.TriggerManager
 	cmds     []*automation.Command
 	sent     []string
 	secrets  []string
+	events   []dispatchedEvent
 }
 
 func (t *testSessionAPI) SessionName() string                                    { return "test" }
@@ -35,6 +44,11 @@ func (t *testSessionAPI) AddTrigger(tr *automation.Trigger) (string, error) {
 	return "", nil
 }
 func (t *testSessionAPI) AppendComms(string, string, bool)                       {}
+func (t *testSessionAPI) DispatchEvent(ev string, data any) {
+	t.mu.Lock()
+	t.events = append(t.events, dispatchedEvent{name: ev, data: data})
+	t.mu.Unlock()
+}
 func (t *testSessionAPI) SetMapStyle(atlas.MapStyle)                             {}
 func (t *testSessionAPI) SetTileZoom(int)                                        {}
 
@@ -365,5 +379,109 @@ func TestAccountMenuSwitchCommandAndRosterParsing(t *testing.T) {
 	a.OnGMCP("Char.Group", nil, map[string]any{"grouped": false})
 	if len(a.Snapshot().Group) != 0 {
 		t.Fatalf("expected group cleared on grouped=false, got %+v", a.Snapshot().Group)
+	}
+}
+
+func TestImmVnumNotParsedAsStackQuantity(t *testing.T) {
+	a := New()
+	a.OnLine("\x1b[1;35mThe Temple Plaza [ N S E W ]\x1b[0m", "The Temple Plaza [ N S E W ]")
+	a.OnLine("\x1b[0;37mA large fountain carved from crimson-streaked marble is here. Vnum:[3137]\x1b[0m",
+		"A large fountain carved from crimson-streaked marble is here. Vnum:[3137]")
+	a.OnLine("\x1b[1;37mA pikeman is hovering here. [ hiding ] [2] Vnum:[45102]\x1b[0m",
+		"A pikeman is hovering here. [ hiding ] [2] Vnum:[45102]")
+	sr, ok := a.watcher.OnPrompt("3005", "The Temple Plaza", "Midgaard City", "City")
+	if !ok {
+		t.Fatalf("expected RoomWatcher parse")
+	}
+	if len(sr.Items) != 1 || sr.Items[0].Quantity != 1 {
+		t.Fatalf("expected fountain qty=1 (ignoring Vnum:[3137]), got %+v", sr.Items)
+	}
+	if len(sr.Mobs) != 1 || sr.Mobs[0].Quantity != 2 {
+		t.Fatalf("expected pikeman qty=2 (ignoring Vnum:[45102]), got %+v", sr.Mobs)
+	}
+}
+
+func TestRebasedHeroBarTravelProgressRichGroupAndSellEvents(t *testing.T) {
+	// GH#83: Hero bar hidden below level 50, at level >= 100, or when HeroTNL <= 0.
+	if show, _, _ := rebasedHeroProgress(49, 1000, 2000); show {
+		t.Fatalf("expected Hero bar hidden at L49")
+	}
+	if show, _, _ := rebasedHeroProgress(102, 26000, 0); show {
+		t.Fatalf("expected Hero bar hidden at L102")
+	}
+	// GH#99: Rebased at L99 -> L100 (span = 25555 - 25200 = 355); HeroTNL=155 -> 200/355 earned!
+	show, earned, span := rebasedHeroProgress(99, 25400, 155)
+	if !show || earned != 200 || span != 355 {
+		t.Fatalf("rebasedHeroProgress(99, 25400, 155) = (%v, %d, %d), want (true, 200, 355)", show, earned, span)
+	}
+
+	// GH#70 + GH#86 + GH#101: travel progress bar + events, rich TrueColor group panel, sell/haggle events.
+	w := atlas.NewWorld("kallisti", nil)
+	w.UpsertRoom(atlas.Room{MUD: "kallisti", Vnum: "3001", Name: "Temple", Exits: map[string]atlas.Exit{"south": {FromVnum: "3001", Direction: "south", ToVnum: "3005"}}})
+	w.UpsertRoom(atlas.Room{MUD: "kallisti", Vnum: "3005", Name: "Temple Plaza", Exits: map[string]atlas.Exit{"south": {FromVnum: "3005", Direction: "south", ToVnum: "3014"}}})
+	w.UpsertRoom(atlas.Room{MUD: "kallisti", Vnum: "3014", Name: "Market Square"})
+
+	a := New()
+	api := &testSessionAPI{w: w, triggers: automation.NewTriggerManager()}
+	a.InitSession(api)
+	a.OnGMCP("Char.Name", nil, map[string]any{"name": "Krug"})
+	a.OnGMCP("Char.Base", nil, map[string]any{"level": 99, "class": "Dreadlord", "race": "Giant"})
+	a.OnGMCP("Char.Vitals", nil, map[string]any{"hp": 5000, "maxhp": 6000, "mana": 2000, "maxmana": 3000, "stamina": 1500, "maxstamina": 2000})
+	a.OnGMCP("Char.Experience", nil, map[string]any{"hero_points": 25400, "hero_points_tnl": 155})
+	a.OnGMCP("Char.Group", nil, map[string]any{
+		"grouped": true, "level": 99,
+		"members": []any{
+			map[string]any{"name": "Pif", "health": 95, "stamina": 80, "is_leader": "1", "with_leader": "1"},
+			map[string]any{"name": "Bif", "health": 60, "stamina": 45, "is_leader": "0", "with_leader": "0"},
+		},
+	})
+	a.OnGMCP("Room.Info", nil, map[string]any{"num": "3001", "name": "Temple", "area": "Midgaard City"})
+
+	left := a.RenderLeftPanel(26)
+	if !strings.Contains(left, "HR") || !strings.Contains(left, "\x1b[38;2;") || !strings.Contains(left, "★") || !strings.Contains(left, "⚠") {
+		t.Fatalf("expected TrueColor Hero bar + rich group badges in left panel, got:\n%s", left)
+	}
+
+	var gotoCmd *automation.Command
+	for _, c := range api.cmds {
+		if c.Name == "goto" {
+			gotoCmd = c
+			break
+		}
+	}
+	if err := gotoCmd.Handler("3014"); err != nil {
+		t.Fatalf("#goto 3014: %v", err)
+	}
+	right := a.RenderRightPanel(26)
+	if !strings.Contains(right, "Travel") || !strings.Contains(right, "Market Square") || !strings.Contains(right, "0/2") {
+		t.Fatalf("expected Travel progress bar in right panel, got:\n%s", right)
+	}
+	a.OnGMCP("Room.Info", nil, map[string]any{"num": "3005", "name": "Temple Plaza"})
+	a.OnGMCP("Room.Info", nil, map[string]any{"num": "3014", "name": "Market Square"})
+	time.Sleep(30 * time.Millisecond)
+
+	// Shop sell + haggle sequence -> emits kallisti.sell event!
+	a.OnLine("", "You haggle to increase the price by 4200 coins.")
+	a.OnLine("", "The Bone Buyer tells you, 'Here is 47120 gold coins for that!'")
+	a.OnLine("", "The Bone Buyer now has some divine carved bone.")
+
+	api.mu.Lock()
+	evs := append([]dispatchedEvent(nil), api.events...)
+	api.mu.Unlock()
+	seen := map[string]bool{}
+	var sellData map[string]any
+	for _, e := range evs {
+		seen[e.name] = true
+		if e.name == "kallisti.sell" {
+			sellData, _ = e.data.(map[string]any)
+		}
+	}
+	for _, want := range []string{"travel.start", "travel.progress", "travel.done", "kallisti.sell"} {
+		if !seen[want] {
+			t.Fatalf("expected event %q, got events=%+v", want, evs)
+		}
+	}
+	if sellData == nil || sellData["gold"] != int64(47120) || sellData["haggle"] != int64(4200) {
+		t.Fatalf("unexpected kallisti.sell payload: %+v", sellData)
 	}
 }

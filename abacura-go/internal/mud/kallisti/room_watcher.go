@@ -41,6 +41,7 @@ var (
 	reHeaderPlain   = regexp.MustCompile(`^([^\[]+)( \[ .* \])*( \[ .* \])`)
 	reItemQty       = regexp.MustCompile(`\(([0-9]+)\)`)
 	reMobQty        = regexp.MustCompile(`\[([0-9]+)\]`)
+	reImmVnum       = regexp.MustCompile(`(?i)\s*Vnum:\s*\[\d+\]`)
 	reQuestLine     = regexp.MustCompile(`\x1b\[0;37m\.\.\.\..*may have a \x1b\[22;36mquest\x1b\[0m for you`)
 	rePlayerLine    = regexp.MustCompile(`^(?:\x1b\[[01](?:;[0-9]+)*m)+\x1b\[1;33m([A-Z]\w+)\x1b\[0m`)
 	reMobLine       = regexp.MustCompile(`^(?:\x1b\[1;37m|\x1b\[0;37m\x1b\[1;3[0-9]m)+.*`)
@@ -195,26 +196,28 @@ func ParseRoomLines(lines []rawLine) ScannedRoom {
 			continue
 		}
 		if reMobLine.MatchString(cleanRaw) {
-			qty := extractQty(s, reMobQty)
+			cleanDesc := strings.TrimSpace(reImmVnum.ReplaceAllString(s, ""))
+			qty := extractQty(cleanDesc, reMobQty)
 			sr.Mobs = append(sr.Mobs, ScannedEntity{
-				Description: s,
+				Description: cleanDesc,
 				Quantity:    qty,
 				HasQuest:    nextHasQuest,
-				Fighting:    strings.Contains(s, "fighting"),
+				Fighting:    strings.Contains(cleanDesc, "fighting"),
 			})
 			nextHasQuest = false
 			continue
 		}
 		if reItemLine.MatchString(cleanRaw) {
-			qty := extractQty(s, reItemQty)
-			if (strings.Contains(s, "corpse") && strings.Contains(s, "lying")) || strings.Contains(s, "pile of ashes lie here") {
+			cleanDesc := strings.TrimSpace(reImmVnum.ReplaceAllString(s, ""))
+			qty := extractQty(cleanDesc, reItemQty)
+			if (strings.Contains(cleanDesc, "corpse") && strings.Contains(cleanDesc, "lying")) || strings.Contains(cleanDesc, "pile of ashes lie here") {
 				sr.Corpses = append(sr.Corpses, ScannedEntity{
-					Description: s,
+					Description: cleanDesc,
 					Quantity:    qty,
 				})
 			} else {
 				sr.Items = append(sr.Items, ScannedEntity{
-					Description: s,
+					Description: cleanDesc,
 					Quantity:    qty,
 				})
 			}
