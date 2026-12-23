@@ -314,3 +314,40 @@ func TestLuaQueueAddTimeoutAndChainTimeout(t *testing.T) {
 		t.Fatalf("expected 0 stale commands dispatched after timeout, got %v", h.sent)
 	}
 }
+
+func TestLuaQueueWaitForOptionAndValidation(t *testing.T) {
+	h := newFakeHost()
+	rt := NewRuntime(h)
+	defer rt.Close()
+
+	if _, err := rt.Eval(`
+		queue.add_chain({
+			{ cmd = "sac corpse", q = "nco", dur = 0 },
+			{ cmd = "look", q = "nco", dur = 0, wait_for = "^You sacrifice the corpse", timeout = 8.0 },
+		})
+	`); err != nil {
+		t.Fatalf("eval wait_for chain: %v", err)
+	}
+
+	h.queue.Step(time.Now())
+	h.mu.Lock()
+	gotBefore := append([]string(nil), h.sent...)
+	h.mu.Unlock()
+	if len(gotBefore) != 1 || gotBefore[0] != "sac corpse" {
+		t.Fatalf("expected only [sac corpse] before match, got %v", gotBefore)
+	}
+
+	h.queue.NotifyLine("You sacrifice the corpse to the gods.")
+	h.queue.Step(time.Now())
+	h.mu.Lock()
+	gotAfter := append([]string(nil), h.sent...)
+	h.mu.Unlock()
+	if len(gotAfter) != 2 || gotAfter[1] != "look" {
+		t.Fatalf("expected [sac corpse, look] after match, got %v", gotAfter)
+	}
+
+	// Invalid regex must raise a Lua error rather than silently hanging forever.
+	if _, err := rt.Eval(`queue.add("look", { wait_for = "[unclosed" })`); err == nil {
+		t.Fatalf("expected invalid wait_for regex to error in Lua")
+	}
+}

@@ -832,6 +832,11 @@ func (s *Session) processIncomingLine(raw, stripped string, isPrompt bool) {
 		s.Adapter.OnLine(ctx.Raw, ctx.Stripped)
 	}
 
+	// Unlock any TaskQueue entries waiting on a `wait_for` regex barrier (lock-free fast path).
+	if s.Queue != nil {
+		s.Queue.NotifyLine(ctx.Stripped)
+	}
+
 	now := time.Now()
 	if !ctx.Gag {
 		s.appendScrollback(OutputLine{

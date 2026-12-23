@@ -195,3 +195,54 @@ func BenchmarkTriggerManagerProcess(b *testing.B) {
 		tm.Process(ctx)
 	}
 }
+
+func TestTaskQueueWaitForChainBarrier(t *testing.T) {
+	var executed []string
+	tq := NewTaskQueue(func(cmd, tag string) {
+		executed = append(executed, cmd)
+	}, nil)
+
+	// Classic instant-vs-queued pair: `look` must NOT fire until `sac corpse` has been
+	// sent AND the MUD replies with "You sacrifice the corpse to the gods."
+	tq.AddChain(
+		Task{Cmd: "extract corpse", Queue: "nco", Duration: 0},
+		Task{Cmd: "get corpse", Queue: "nco", Duration: 0},
+		Task{Cmd: "sac corpse", Queue: "nco", Duration: 0},
+		Task{Cmd: "look", Queue: "nco", Duration: 0, WaitFor: `^You sacrifice the corpse to the gods\.`, Timeout: 5 * time.Second},
+	)
+
+	// A matching line BEFORE `sac corpse` is even sent must NOT prematurely unlock `look`!
+	if n := tq.NotifyLine("You sacrifice the corpse to the gods."); n != 0 {
+		t.Fatalf("expected 0 unlocked before WaitPrior inserted, got %d", n)
+	}
+
+	// Step dispatches extract/get/sac, but holds `look` behind the wait_for barrier.
+	tq.Step(time.Now())
+	wantBefore := []string{"extract corpse", "get corpse", "sac corpse"}
+	if !reflect.DeepEqual(executed, wantBefore) {
+		t.Fatalf("executed before match = %v, want %v", executed, wantBefore)
+	}
+
+	// Non-matching lines keep `look` held.
+	if n := tq.NotifyLine("You extract some divine bone from a huskarl."); n != 0 {
+		t.Fatalf("unexpected unlock on non-matching line: %d", n)
+	}
+	tq.Step(time.Now())
+	if len(executed) != 3 {
+		t.Fatalf("look dispatched prematurely: %v", executed)
+	}
+
+	// Matching confirmation unlocks `look` immediately!
+	if n := tq.NotifyLine("You sacrifice the corpse to the gods."); n != 1 {
+		t.Fatalf("expected 1 unlocked on matching line, got %d", n)
+	}
+	tq.Step(time.Now())
+	wantAfter := []string{"extract corpse", "get corpse", "sac corpse", "look"}
+	if !reflect.DeepEqual(executed, wantAfter) {
+		t.Fatalf("executed after match = %v, want %v", executed, wantAfter)
+	}
+	// Fast-path flag must clear back to false once no wait_for tasks remain.
+	if tq.hasWaitFor.Load() {
+		t.Fatalf("expected hasWaitFor=false after all wait_for tasks dispatched")
+	}
+}

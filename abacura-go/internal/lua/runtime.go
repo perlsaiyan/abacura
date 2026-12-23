@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -764,6 +765,14 @@ func (rt *Runtime) registerAPI() {
 			if v, ok := opts.RawGetString("max_queue").(glua.LNumber); ok {
 				task.MaxServerQueue = int(v)
 			}
+			if v, ok := opts.RawGetString("wait_for").(glua.LString); ok && string(v) != "" {
+				pat := string(v)
+				if _, err := regexp.Compile(pat); err != nil {
+					L.ArgError(2, fmt.Sprintf("invalid wait_for regex %q: %v", pat, err))
+					return 0
+				}
+				task.WaitFor = pat
+			}
 		}
 		id := rt.host.EnqueueTask(task)
 		L.Push(glua.LNumber(id))
@@ -808,6 +817,14 @@ func (rt *Runtime) registerAPI() {
 				}
 				if v, ok := tv.RawGetString("max_queue").(glua.LNumber); ok {
 					task.MaxServerQueue = int(v)
+				}
+				if v, ok := tv.RawGetString("wait_for").(glua.LString); ok && string(v) != "" {
+					pat := string(v)
+					if _, err := regexp.Compile(pat); err != nil {
+						L.ArgError(1, fmt.Sprintf("invalid wait_for regex %q: %v", pat, err))
+						return 0
+					}
+					task.WaitFor = pat
 				}
 			}
 			if strings.TrimSpace(task.Cmd) != "" {

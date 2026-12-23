@@ -2,6 +2,7 @@ package automation
 
 import (
 	"context"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -38,7 +39,9 @@ type Task struct {
 	Delay       time.Duration
 	Timeout        time.Duration
 	Exclusive      bool
-	MaxServerQueue int // if > 0, wait until server-side command queue depth < MaxServerQueue
+	MaxServerQueue int    // if > 0, wait until server-side command queue depth < MaxServerQueue
+	WaitFor        string // optional RE2 regex; task waits until an incoming MUD line matches (after WaitPrior is inserted)
+	waitForRe      *regexp.Regexp
 	QueuedAt       time.Time
 	InsertCheck    func() bool `json:"-"`
 	WaitPrior      *Task       `json:"-"`
@@ -73,6 +76,7 @@ type TaskSnapshot struct {
 type TaskQueue struct {
 	mu              sync.Mutex
 	nextID          atomic.Uint64
+	hasWaitFor      atomic.Bool
 	queues          map[string]QueuePolicy
 	tasks           []*Task
 	nextCommandTime time.Time
@@ -144,6 +148,51 @@ func (tq *TaskQueue) Notify() {
 	}
 }
 
+// NotifyLine checks whether an incoming stripped MUD line satisfies any armed Task.WaitFor
+// regex barrier. When no pending task has a WaitFor gate (the common case), this returns
+// immediately after a single atomic load with zero locking and zero allocations.
+func (tq *TaskQueue) NotifyLine(stripped string) int {
+	if !tq.hasWaitFor.Load() {
+		return 0
+	}
+	tq.mu.Lock()
+	unlocked := 0
+	remaining := false
+	for _, t := range tq.tasks {
+		if t.waitForRe == nil {
+			continue
+		}
+		// A chained task's wait_for only arms once its predecessor has actually been sent!
+		if t.WaitPrior != nil && !t.WaitPrior.Inserted {
+			remaining = true
+			continue
+		}
+		if t.waitForRe.MatchString(stripped) {
+			t.waitForRe = nil
+			unlocked++
+		} else {
+			remaining = true
+		}
+	}
+	tq.hasWaitFor.Store(remaining)
+	tq.mu.Unlock()
+
+	if unlocked > 0 {
+		tq.Notify()
+	}
+	return unlocked
+}
+
+func (tq *TaskQueue) updateHasWaitForLocked() {
+	for _, t := range tq.tasks {
+		if t.waitForRe != nil {
+			tq.hasWaitFor.Store(true)
+			return
+		}
+	}
+	tq.hasWaitFor.Store(false)
+}
+
 // SetQueues replaces the queue policies and re-sorts pending tasks.
 func (tq *TaskQueue) SetQueues(policies map[string]QueuePolicy) {
 	tq.mu.Lock()
@@ -178,11 +227,19 @@ func (tq *TaskQueue) Add(t Task) uint64 {
 			}
 		}
 	}
+	if t.WaitFor != "" {
+		if re, err := regexp.Compile(t.WaitFor); err == nil {
+			t.waitForRe = re
+		}
+	}
 	t.ID = tq.nextID.Add(1)
 	t.QueuedAt = time.Now()
 	t.Inserted = false
 	taskPtr := &t
 	tq.tasks = append(tq.tasks, taskPtr)
+	if taskPtr.waitForRe != nil {
+		tq.hasWaitFor.Store(true)
+	}
 	tq.sortLocked()
 	snap := tq.snapshotLocked(time.Now())
 	tq.mu.Unlock()
@@ -205,12 +262,20 @@ func (tq *TaskQueue) AddChain(tasks ...Task) []uint64 {
 		if t.Priority == 0 {
 			t.Priority = DefaultQueuePriority
 		}
+		if t.WaitFor != "" {
+			if re, err := regexp.Compile(t.WaitFor); err == nil {
+				t.waitForRe = re
+			}
+		}
 		t.ID = tq.nextID.Add(1)
 		t.QueuedAt = now
 		t.Inserted = false
 		t.WaitPrior = prior
 		ptr := &t
 		tq.tasks = append(tq.tasks, ptr)
+		if ptr.waitForRe != nil {
+			tq.hasWaitFor.Store(true)
+		}
 		prior = ptr
 		ids = append(ids, ptr.ID)
 	}
@@ -230,6 +295,7 @@ func (tq *TaskQueue) Flush(queueName string) int {
 	if queueName == "" {
 		removed = len(tq.tasks)
 		tq.tasks = nil
+		tq.hasWaitFor.Store(false)
 	} else {
 		lower := strings.ToLower(queueName)
 		drop := make(map[*Task]struct{})
@@ -472,6 +538,9 @@ func (tq *TaskQueue) findNextReadyLocked(now time.Time) int {
 		if t.WaitPrior != nil && !t.WaitPrior.Inserted {
 			continue
 		}
+		if t.waitForRe != nil {
+			continue
+		}
 		return i
 	}
 	return -1
@@ -519,6 +588,7 @@ func (tq *TaskQueue) removeSetLocked(drop map[*Task]struct{}) {
 		kept = append(kept, t)
 	}
 	tq.tasks = kept
+	tq.updateHasWaitForLocked()
 }
 
 func (tq *TaskQueue) snapshotLocked(now time.Time) TaskSnapshot {
