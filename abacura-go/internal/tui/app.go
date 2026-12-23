@@ -24,7 +24,11 @@ type EngineMsg struct {
 	Event engine.UIEvent
 }
 
-type frameFlushMsg struct{}
+// EngineBatchMsg coalesces a burst of engine.UIEvent updates into a single Bubble Tea
+// Update/View cycle (preventing N full-screen renders for an N-line MUD combat round).
+type EngineBatchMsg struct {
+	Events []engine.UIEvent
+}
 
 // Styles defines the TUI theme using Lip Gloss v2.
 type Styles struct {
@@ -83,6 +87,13 @@ type sessionView struct {
 	cachedMapStr     string
 	cachedMapImg     *image.RGBA
 	cachedMapKey     string
+
+	leftGen        uint64
+	rightGen       uint64
+	leftPaneKey    string
+	leftPaneCache  string
+	rightPaneKey   string
+	rightPaneCache string
 }
 
 type persistedLayout struct {
@@ -150,7 +161,6 @@ type AppModel struct {
 	tabBoxes   []tabHitBox
 	aiInput    bool
 
-	flushArmed bool
 	views      map[string]*sessionView
 	input      textinput.Model
 }
@@ -318,12 +328,27 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 
-	case frameFlushMsg:
-		m.flushArmed = false
-		return m, nil
-
 	case EngineMsg:
 		return m.handleEngineEvent(msg.Event)
+
+	case EngineBatchMsg:
+		var cmds []tea.Cmd
+		for _, ev := range msg.Events {
+			_, cmd := m.handleEngineEvent(ev)
+			if cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			if ev.Kind == engine.UIEventQuit {
+				return m, tea.Quit
+			}
+		}
+		if len(cmds) == 0 {
+			return m, nil
+		}
+		if len(cmds) == 1 {
+			return m, cmds[0]
+		}
+		return m, tea.Batch(cmds...)
 
 	case tea.KeyPressMsg:
 		if m.settingsModal != nil {
@@ -595,16 +620,6 @@ func (m *AppModel) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd
 	return m, nil
 }
 
-func (m *AppModel) armFlush() tea.Cmd {
-	if m.flushArmed {
-		return nil
-	}
-	m.flushArmed = true
-	return tea.Tick(16*time.Millisecond, func(time.Time) tea.Msg {
-		return frameFlushMsg{}
-	})
-}
-
 func (m *AppModel) handleEngineEvent(ev engine.UIEvent) (tea.Model, tea.Cmd) {
 	switch ev.Kind {
 	case engine.UIEventQuit:
@@ -626,9 +641,6 @@ func (m *AppModel) handleEngineEvent(ev engine.UIEvent) (tea.Model, tea.Cmd) {
 	case engine.UIEventLine:
 		sv := m.ensureView(ev.Session)
 		sv.scroll.Append(ev.Raw)
-		if m.isVisibleSession(ev.Session) {
-			return m, m.armFlush()
-		}
 
 	case engine.UIEventComms:
 		sv := m.ensureView(ev.Session)
@@ -640,23 +652,29 @@ func (m *AppModel) handleEngineEvent(ev engine.UIEvent) (tea.Model, tea.Cmd) {
 		if !ev.CommsSilent && (!m.showComms || ev.Session != m.activeSession) {
 			sv.unreadComms++
 		}
-		if m.isVisibleSession(ev.Session) {
-			return m, m.armFlush()
-		}
 
 	case engine.UIEventStateChange:
 		sv := m.ensureView(ev.Session)
 		sv.connected = ev.Connected
 		sv.vitals = ev.Vitals
+		sv.leftGen++
+		sv.rightGen++
+
+	case engine.UIEventPanelsUpdated:
+		sv := m.ensureView(ev.Session)
+		sv.leftGen++
+		sv.rightGen++
 
 	case engine.UIEventQueueUpdate:
 		sv := m.ensureView(ev.Session)
 		sv.queue = ev.Queue
+		sv.rightGen++
 
 	case engine.UIEventMapStyle:
 		sv := m.ensureView(ev.Session)
 		sv.mapStyle = ev.MapStyle
 		sv.cachedMapVnum = ""
+		sv.rightGen++
 		m.defaultMapStyle = ev.MapStyle
 		m.saveLayout()
 
@@ -665,6 +683,7 @@ func (m *AppModel) handleEngineEvent(ev engine.UIEvent) (tea.Model, tea.Cmd) {
 			m.tileZoom = ev.TileZoom
 			for _, sv := range m.views {
 				sv.cachedMapVnum = ""
+				sv.rightGen++
 			}
 			m.saveLayout()
 		}
@@ -1229,21 +1248,36 @@ func (m *AppModel) View() tea.View {
 	}
 
 	var rowParts []string
-	hasTileOverlay := rightW > 0 && m.ensureView(m.activeSession).mapStyle == atlas.MapStyleTiles
+	activeSV := m.ensureView(m.activeSession)
+	hasTileOverlay := rightW > 0 && activeSV.mapStyle == atlas.MapStyleTiles
 	if leftW > 0 {
-		leftPane := m.renderLeftSidebar(leftW, bodyH)
-		if hasTileOverlay {
-			leftPane = stampAntiScrollPadding(leftPane, true)
+		lkey := fmt.Sprintf("%s|%dx%d|%s|%v|%d|%s", m.theme.Name, leftW, bodyH, m.dragTarget, hasTileOverlay, activeSV.leftGen, activeSV.vitals.RoomVnum)
+		if activeSV.leftPaneKey != lkey {
+			leftPane := m.renderLeftSidebar(leftW, bodyH)
+			if hasTileOverlay {
+				leftPane = stampAntiScrollPadding(leftPane, true)
+			}
+			activeSV.leftPaneCache = leftPane
+			activeSV.leftPaneKey = lkey
 		}
-		rowParts = append(rowParts, leftPane)
+		rowParts = append(rowParts, activeSV.leftPaneCache)
 	}
 	rowParts = append(rowParts, m.renderCenterOutput(centerW, bodyH))
 	if rightW > 0 {
-		rightPane := m.renderRightSidebar(rightW, bodyH)
-		if hasTileOverlay {
-			rightPane = stampAntiScrollPadding(rightPane, false)
+		worldVer, roomCount := m.backend.WorldVersion(m.activeSession)
+		mapH := m.effectiveMapHeight(bodyH)
+		rkey := fmt.Sprintf("%s|%dx%d|%s|%v|%d|%s|%s|%d|%d|%d|%d",
+			m.theme.Name, rightW, bodyH, m.dragTarget, hasTileOverlay, activeSV.rightGen,
+			activeSV.vitals.RoomVnum, activeSV.mapStyle, mapH, m.tileZoom, worldVer, roomCount)
+		if activeSV.rightPaneKey != rkey {
+			rightPane := m.renderRightSidebar(rightW, bodyH)
+			if hasTileOverlay {
+				rightPane = stampAntiScrollPadding(rightPane, false)
+			}
+			activeSV.rightPaneCache = rightPane
+			activeSV.rightPaneKey = rkey
 		}
-		rowParts = append(rowParts, rightPane)
+		rowParts = append(rowParts, activeSV.rightPaneCache)
 	}
 	if aiW > 0 {
 		rowParts = append(rowParts, m.renderAIDrawer(aiW, bodyH))

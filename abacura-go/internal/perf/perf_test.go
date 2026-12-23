@@ -110,3 +110,32 @@ func TestCollectorConcurrentSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCollectorRemoteTUIPerfAndReset(t *testing.T) {
+	c := NewCollector()
+	if gen := c.TUIResetGen(); gen != 0 {
+		t.Fatalf("initial TUIResetGen = %d, want 0", gen)
+	}
+
+	// Headless daemon has 0 local TUI renders; remote TUI snapshot should surface in Snapshot().
+	remote := TUISnapshot{
+		ViewRender:    HistSummary{Count: 42, AvgMs: 1.2, P50Ms: 0.9, P95Ms: 2.5, MaxMs: 4.0, LastMs: 1.0},
+		MapTextRender: HistSummary{Count: 5, AvgMs: 0.4, P50Ms: 0.3, P95Ms: 0.8, MaxMs: 0.8, LastMs: 0.3},
+	}
+	c.SetRemoteTUI(remote)
+
+	snap := c.Snapshot("pif")
+	if snap.TUI.ViewRender.Count != 42 || snap.TUI.MapTextRender.Count != 5 {
+		t.Fatalf("expected remote TUI snapshot in headless collector, got %+v", snap.TUI)
+	}
+
+	// Reset clears remote TUI and increments TUIResetGen so attached clients reset too.
+	c.Reset("pif")
+	if gen := c.TUIResetGen(); gen != 1 {
+		t.Fatalf("post-reset TUIResetGen = %d, want 1", gen)
+	}
+	snap = c.Snapshot("pif")
+	if snap.TUI.ViewRender.Count != 0 {
+		t.Fatalf("expected cleared TUI count after reset, got %+v", snap.TUI)
+	}
+}

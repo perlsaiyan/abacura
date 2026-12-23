@@ -18,9 +18,10 @@ import (
 )
 
 type panelCacheEntry struct {
-	width int
-	seq   uint64
-	text  string
+	width    int
+	seq      uint64
+	text     string
+	fetching bool
 }
 
 // Client connects to an Abacura daemon over its Unix domain socket and implements
@@ -47,14 +48,17 @@ type Client struct {
 	active       string
 	aiProviders  []string
 	layout       string
-	snapshots    map[string]tui.SessionSnapshot
-	worldVers    map[string]uint64
-	roomCounts   map[string]int
-	unread       map[string]int
-	autonomy     map[string]string
-	stateSeq     map[string]uint64
-	leftPanels   map[string]panelCacheEntry
-	rightPanels  map[string]panelCacheEntry
+	snapshots        map[string]tui.SessionSnapshot
+	worldVers        map[string]uint64
+	roomCounts       map[string]int
+	worldKnown       map[string]bool
+	unread           map[string]int
+	autonomy         map[string]string
+	stateSeq         map[string]uint64
+	leftPanels       map[string]panelCacheEntry
+	rightPanels      map[string]panelCacheEntry
+	lastPerfResetGen uint64
+	perfResetInit    bool
 
 	closeOnce sync.Once
 	closedCh  chan struct{}
@@ -81,6 +85,7 @@ func Dial(socketPath string) (*Client, error) {
 		snapshots:   make(map[string]tui.SessionSnapshot),
 		worldVers:   make(map[string]uint64),
 		roomCounts:  make(map[string]int),
+		worldKnown:  make(map[string]bool),
 		unread:      make(map[string]int),
 		autonomy:    make(map[string]string),
 		stateSeq:    make(map[string]uint64),
@@ -89,6 +94,7 @@ func Dial(socketPath string) (*Client, error) {
 		closedCh:    make(chan struct{}),
 	}
 	go c.readLoop()
+	go c.tuiPerfReporter()
 	return c, nil
 }
 
@@ -115,10 +121,13 @@ func (c *Client) Attach() (*AttachSnapshot, error) {
 	c.order = append([]string(nil), snap.SessionNames...)
 	c.aiProviders = append([]string(nil), snap.AIProviders...)
 	c.layout = snap.Layout
+	c.lastPerfResetGen = snap.PerfResetGen
+	c.perfResetInit = true
 	for name, sn := range snap.Sessions {
 		c.snapshots[name] = sn
 		c.worldVers[name] = sn.WorldVer
 		c.roomCounts[name] = sn.RoomCount
+		c.worldKnown[name] = true
 		c.unread[name] = sn.Unread
 		c.autonomy[name] = sn.Autonomy
 		c.stateSeq[name]++
@@ -199,6 +208,7 @@ func (c *Client) applyWireEvent(we *WireEvent) {
 	ev := we.UIEvent
 	c.stateMu.Lock()
 	if ev.Session != "" {
+		c.worldKnown[ev.Session] = true
 		if we.WorldVer > 0 {
 			c.worldVers[ev.Session] = we.WorldVer
 		}
@@ -362,6 +372,7 @@ func (c *Client) SessionSnapshot(name string) (tui.SessionSnapshot, bool) {
 	c.snapshots[name] = sn
 	c.worldVers[name] = sn.WorldVer
 	c.roomCounts[name] = sn.RoomCount
+	c.worldKnown[name] = true
 	c.autonomy[name] = sn.Autonomy
 	c.stateMu.Unlock()
 	return sn, true
@@ -461,44 +472,142 @@ func (c *Client) ConfigureAutonomy(session string, mode config.AutonomyMode, rat
 	_ = c.call("configure_autonomy", autonomyParam{Session: session, Mode: mode, Rate: rate, Blocked: blocked}, nil)
 }
 
-func (c *Client) RenderLeftPanel(session string, width int) string {
-	c.stateMu.RLock()
-	seq := c.stateSeq[session]
-	if ent, ok := c.leftPanels[session]; ok && ent.width == width && ent.seq == seq {
-		c.stateMu.RUnlock()
-		return ent.text
+// ReportTUIPerf pushes the local TUI rendering metrics snapshot to the daemon and
+// resets the local histograms if the daemon's perf counters were reset since last report.
+func (c *Client) ReportTUIPerf() error {
+	if c.perfTUI == nil {
+		return nil
 	}
+	c.stateMu.RLock()
+	gen := c.lastPerfResetGen
 	c.stateMu.RUnlock()
 
-	var res map[string]string
-	if err := c.call("render_left_panel", panelParam{Session: session, Width: width}, &res); err != nil {
-		return ""
+	snap := c.perfTUI.Snapshot()
+	var res reportTUIPerfResult
+	if err := c.call("report_tui_perf", reportTUIPerfParam{ResetGen: gen, Snapshot: snap}, &res); err != nil {
+		return err
 	}
-	txt := res["text"]
 	c.stateMu.Lock()
-	c.leftPanels[session] = panelCacheEntry{width: width, seq: seq, text: txt}
+	if !c.perfResetInit {
+		c.perfResetInit = true
+		c.lastPerfResetGen = res.ResetGen
+	} else if res.ResetGen != c.lastPerfResetGen {
+		c.lastPerfResetGen = res.ResetGen
+		c.perfTUI.Reset()
+	}
 	c.stateMu.Unlock()
-	return txt
+	return nil
+}
+
+func (c *Client) tuiPerfReporter() {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	var lastCount uint64
+	for {
+		select {
+		case <-c.closedCh:
+			return
+		case <-ticker.C:
+			if c.perfTUI == nil {
+				continue
+			}
+			snap := c.perfTUI.Snapshot()
+			cur := snap.ViewRender.Count + snap.MapTileRender.Count + snap.MapTextRender.Count
+			if cur == 0 && lastCount == 0 {
+				continue
+			}
+			lastCount = cur
+			_ = c.ReportTUIPerf()
+		}
+	}
+}
+
+func (c *Client) RenderLeftPanel(session string, width int) string {
+	return c.renderPanelCached(session, width, true)
 }
 
 func (c *Client) RenderRightPanel(session string, width int) string {
-	c.stateMu.RLock()
-	seq := c.stateSeq[session]
-	if ent, ok := c.rightPanels[session]; ok && ent.width == width && ent.seq == seq {
-		c.stateMu.RUnlock()
-		return ent.text
-	}
-	c.stateMu.RUnlock()
+	return c.renderPanelCached(session, width, false)
+}
 
-	var res map[string]string
-	if err := c.call("render_right_panel", panelParam{Session: session, Width: width}, &res); err != nil {
-		return ""
-	}
-	txt := res["text"]
+// renderPanelCached is 100% non-blocking so AppModel.View() never performs a synchronous
+// Unix-socket RPC on the Bubble Tea render thread. Stale entries trigger a single coalesced
+// background refresh that emits UIEventPanelsUpdated only if the rendered text changed.
+func (c *Client) renderPanelCached(session string, width int, isLeft bool) string {
 	c.stateMu.Lock()
-	c.rightPanels[session] = panelCacheEntry{width: width, seq: seq, text: txt}
+	panels := c.rightPanels
+	if isLeft {
+		panels = c.leftPanels
+	}
+	seq := c.stateSeq[session]
+	ent := panels[session]
+	text := ent.text
+	needFetch := (ent.width != width || ent.seq != seq || (ent.seq == 0 && seq == 0 && ent.width == 0)) && !ent.fetching
+	if needFetch {
+		ent.fetching = true
+		panels[session] = ent
+	}
 	c.stateMu.Unlock()
-	return txt
+
+	if needFetch {
+		go c.fetchPanelAsync(session, width, seq, isLeft)
+	}
+	return text
+}
+
+func (c *Client) fetchPanelAsync(session string, width int, reqSeq uint64, isLeft bool) {
+	method := "render_right_panel"
+	if isLeft {
+		method = "render_left_panel"
+	}
+	for {
+		var res map[string]string
+		err := c.call(method, panelParam{Session: session, Width: width}, &res)
+
+		c.stateMu.Lock()
+		panels := c.rightPanels
+		if isLeft {
+			panels = c.leftPanels
+		}
+		if err != nil {
+			ent := panels[session]
+			ent.fetching = false
+			panels[session] = ent
+			c.stateMu.Unlock()
+			return
+		}
+		txt := res["text"]
+		prev := panels[session].text
+		curSeq := c.stateSeq[session]
+		changed := txt != prev
+		if curSeq != reqSeq {
+			// Another state change arrived while this RPC was in flight; store latest text
+			// and loop once more to converge without spawning extra goroutines.
+			panels[session] = panelCacheEntry{width: width, seq: reqSeq, text: txt, fetching: true}
+			reqSeq = curSeq
+			c.stateMu.Unlock()
+			if changed {
+				c.emitSyntheticEvent(engine.UIEvent{Kind: engine.UIEventPanelsUpdated, Session: session})
+			}
+			continue
+		}
+		panels[session] = panelCacheEntry{width: width, seq: reqSeq, text: txt, fetching: false}
+		c.stateMu.Unlock()
+
+		if changed {
+			c.emitSyntheticEvent(engine.UIEvent{Kind: engine.UIEventPanelsUpdated, Session: session})
+		}
+		return
+	}
+}
+
+func (c *Client) emitSyntheticEvent(ev engine.UIEvent) {
+	c.onEventMu.RLock()
+	cb := c.onEvent
+	c.onEventMu.RUnlock()
+	if cb != nil {
+		cb(ev)
+	}
 }
 
 func (c *Client) RenderMapText(session, vnum string, w, h int, style atlas.MapStyle, wild bool) string {
@@ -546,8 +655,9 @@ func (c *Client) WorldVersion(session string) (uint64, int) {
 	c.stateMu.RLock()
 	ver := c.worldVers[session]
 	cnt := c.roomCounts[session]
+	known := c.worldKnown[session]
 	c.stateMu.RUnlock()
-	if ver > 0 || cnt > 0 {
+	if known || ver > 0 || cnt > 0 {
 		return ver, cnt
 	}
 	var res worldVersionResult
@@ -557,6 +667,7 @@ func (c *Client) WorldVersion(session string) (uint64, int) {
 	c.stateMu.Lock()
 	c.worldVers[session] = res.Version
 	c.roomCounts[session] = res.RoomCount
+	c.worldKnown[session] = true
 	c.stateMu.Unlock()
 	return res.Version, res.RoomCount
 }

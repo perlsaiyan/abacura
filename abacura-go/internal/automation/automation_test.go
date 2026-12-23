@@ -1,7 +1,9 @@
 package automation
 
 import (
+	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -117,5 +119,79 @@ func TestTaskQueueServerQueueGateAndRemoveByCmd(t *testing.T) {
 	tq.Step(time.Now())
 	if !reflect.DeepEqual(executed, []string{"icestorm"}) {
 		t.Fatalf("executed = %v, want [icestorm]", executed)
+	}
+}
+
+func TestTriggerManagerConcurrentAddRemoveProcess(t *testing.T) {
+	tm := NewTriggerManager()
+	for i := 0; i < 20; i++ {
+		_, err := tm.Add(&Trigger{
+			Name:     fmt.Sprintf("seed-%d", i),
+			Source:   "base.lua",
+			Pattern:  fmt.Sprintf(`^Seed line %d (\d+)`, i),
+			Priority: i,
+			Callback: func(ctx *LineContext, m []string) {},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	// Concurrent readers calling Process() continuously (lock-free COW path).
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 500; i++ {
+				ctx := &LineContext{
+					Raw:      "Seed line 5 12345",
+					Stripped: "Seed line 5 12345",
+				}
+				_ = tm.Process(ctx)
+			}
+		}()
+	}
+	// Concurrent writer hot-reloading triggers by source.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_, _ = tm.Add(&Trigger{
+				Name:     fmt.Sprintf("dyn-%d", i%5),
+				Source:   "reload.lua",
+				Pattern:  `^Dynamic line (\d+)`,
+				Priority: 10,
+				Callback: func(ctx *LineContext, m []string) {},
+			})
+			if i%10 == 0 {
+				tm.RemoveBySource("reload.lua")
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+func BenchmarkTriggerManagerProcess(b *testing.B) {
+	tm := NewTriggerManager()
+	for i := 0; i < 50; i++ {
+		_, err := tm.Add(&Trigger{
+			Name:     fmt.Sprintf("trg-%d", i),
+			Pattern:  fmt.Sprintf(`^Unique prefix %d matches (\d+)`, i),
+			Priority: i,
+			Callback: func(ctx *LineContext, m []string) {},
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	ctx := &LineContext{
+		Raw:      "You critically vaporize a huskarl with your sting. (244 damage)",
+		Stripped: "You critically vaporize a huskarl with your sting. (244 damage)",
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tm.Process(ctx)
 	}
 }

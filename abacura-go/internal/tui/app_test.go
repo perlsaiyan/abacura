@@ -451,3 +451,47 @@ func TestCommsPanelUnreadBadgeAndToggle(t *testing.T) {
 		t.Fatalf("expected comms bar header & message, got %q", bar)
 	}
 }
+
+func TestEngineBatchMsgAndSidebarRenderCache(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.FilePath = filepath.Join(dir, "config.toml")
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	m := NewAppModel(mgr)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	// Initial render populates both sidebar caches.
+	_ = m.View()
+	sv := m.ensureView("null")
+	if sv.leftPaneCache == "" || sv.rightPaneCache == "" {
+		t.Fatalf("expected initial View() to populate left and right sidebar caches")
+	}
+	origLeftKey := sv.leftPaneKey
+	origRightKey := sv.rightPaneKey
+
+	// Batch of scroll-only MUD lines must append all lines without invalidating sidebar caches.
+	m.Update(EngineBatchMsg{Events: []engine.UIEvent{
+		{Kind: engine.UIEventLine, Session: "null", Raw: "line 1"},
+		{Kind: engine.UIEventLine, Session: "null", Raw: "line 2"},
+		{Kind: engine.UIEventLine, Session: "null", Raw: "line 3"},
+	}})
+	_ = m.View()
+	if sv.scroll.LineCount() < 3 {
+		t.Fatalf("expected >=3 lines after EngineBatchMsg, got %d", sv.scroll.LineCount())
+	}
+	if sv.leftPaneKey != origLeftKey || sv.rightPaneKey != origRightKey {
+		t.Fatalf("scroll-only lines must not invalidate sidebar cache keys")
+	}
+
+	// PanelsUpdated / StateChange must bump cache keys and re-render sidebars cleanly.
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventPanelsUpdated, Session: "null"}})
+	_ = m.View()
+	if sv.leftPaneKey == origLeftKey || sv.rightPaneKey == origRightKey {
+		t.Fatalf("UIEventPanelsUpdated must invalidate sidebar cache keys")
+	}
+}

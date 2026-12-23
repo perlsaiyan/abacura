@@ -1,8 +1,12 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
+	"net"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
@@ -52,6 +56,7 @@ func main() {
 		startAll     = flag.Bool("start-all", false, "Auto-connect all sessions marked auto_connect = true in config.toml")
 		enableMCP    = flag.Bool("mcp", false, "Enable the local 127.0.0.1 Streamable HTTP MCP server")
 		mcpAddr      = flag.String("mcp-addr", "", "Override local MCP bind address (default from config: 127.0.0.1:7331)")
+		pprofAddr    = flag.String("pprof", "", "Optional localhost HTTP pprof bind address (e.g. 127.0.0.1:6060)")
 		showVersion  = flag.Bool("version", false, "Print version and exit")
 	)
 	flag.Parse()
@@ -59,6 +64,10 @@ func main() {
 	if *showVersion {
 		fmt.Printf("abacura %s\n", version)
 		return
+	}
+
+	if closePprof := startPprof(*pprofAddr, "abacura"); closePprof != nil {
+		defer closePprof()
 	}
 
 	cfg, err := config.Load(*cfgPath)
@@ -112,16 +121,7 @@ func main() {
 
 	uiEvents := make(chan engine.UIEvent, 2048)
 	done := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case <-done:
-				return
-			case ev := <-uiEvents:
-				prog.Send(tui.EngineMsg{Event: ev})
-			}
-		}
-	}()
+	go runUIEventPump(prog.Send, uiEvents, nil, done, 16*time.Millisecond)
 	defer close(done)
 
 	mgr.SetUISink(func(ev engine.UIEvent) {
@@ -173,7 +173,12 @@ func runDaemon(args []string) {
 	startAll := fs.Bool("start-all", false, "Auto-connect all sessions marked auto_connect = true")
 	enableMCP := fs.Bool("mcp", false, "Enable the local 127.0.0.1 Streamable HTTP MCP server")
 	mcpAddr := fs.String("mcp-addr", "", "Override local MCP bind address")
+	pprofAddr := fs.String("pprof", "", "Optional localhost HTTP pprof bind address (e.g. 127.0.0.1:6060)")
 	_ = fs.Parse(args)
+
+	if closePprof := startPprof(*pprofAddr, "abacura daemon"); closePprof != nil {
+		defer closePprof()
+	}
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
@@ -250,7 +255,12 @@ func runDaemon(args []string) {
 func runAttach(args []string) {
 	fs := flag.NewFlagSet("attach", flag.ExitOnError)
 	sockPath := fs.String("socket", "", "Unix domain socket path (default: ~/.local/share/abacura/abacura.sock)")
+	pprofAddr := fs.String("pprof", "", "Optional localhost HTTP pprof bind address (e.g. 127.0.0.1:6061)")
 	_ = fs.Parse(args)
+
+	if closePprof := startPprof(*pprofAddr, "abacura attach"); closePprof != nil {
+		defer closePprof()
+	}
 
 	client, err := daemon.Dial(*sockPath)
 	if err != nil {
@@ -269,19 +279,7 @@ func runAttach(args []string) {
 
 	uiEvents := make(chan engine.UIEvent, 2048)
 	done := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case <-done:
-				return
-			case <-client.Closed():
-				prog.Send(tui.EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventQuit}})
-				return
-			case ev := <-uiEvents:
-				prog.Send(tui.EngineMsg{Event: ev})
-			}
-		}
-	}()
+	go runUIEventPump(prog.Send, uiEvents, client.Closed(), done, 16*time.Millisecond)
 	defer close(done)
 
 	client.SetEventHandler(func(ev engine.UIEvent) {
@@ -425,5 +423,138 @@ func runMCPBridge(args []string) {
 	if err := mcp.RunStdioBridge(*url, *token, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "mcp-bridge: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+func isImmediateUIEvent(k engine.UIEventKind) bool {
+	switch k {
+	case engine.UIEventQuit, engine.UIEventSessionSwitch, engine.UIEventPasswordMode,
+		engine.UIEventOpenSetup, engine.UIEventThemeChange:
+		return true
+	default:
+		return false
+	}
+}
+
+// runUIEventPump coalesces rapid bursts of engine.UIEvent values into EngineBatchMsg frames
+// capped at ~1/interval (60fps default) while dispatching idle/interactive events with zero added latency.
+func runUIEventPump(send func(tea.Msg), uiEvents <-chan engine.UIEvent, closed <-chan struct{}, done <-chan struct{}, interval time.Duration) {
+	if interval <= 0 {
+		interval = 16 * time.Millisecond
+	}
+	const maxBatch = 256
+
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	var (
+		batch       []engine.UIEvent
+		lastSend    time.Time
+		timerActive bool
+	)
+
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		out := batch
+		batch = nil
+		if timerActive {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timerActive = false
+		}
+		lastSend = time.Now()
+		send(tui.EngineBatchMsg{Events: out})
+	}
+
+	for {
+		select {
+		case <-done:
+			return
+		case <-closed:
+			flush()
+			send(tui.EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventQuit}})
+			return
+		case <-timer.C:
+			timerActive = false
+			flush()
+		case ev := <-uiEvents:
+			immediate := isImmediateUIEvent(ev.Kind)
+			batch = append(batch, ev)
+			// Opportunistically drain any already-buffered events in the channel.
+		drain:
+			for len(batch) < maxBatch {
+				select {
+				case more := <-uiEvents:
+					if isImmediateUIEvent(more.Kind) {
+						immediate = true
+					}
+					batch = append(batch, more)
+				default:
+					break drain
+				}
+			}
+
+			if immediate || len(batch) >= maxBatch || lastSend.IsZero() || time.Since(lastSend) >= interval {
+				flush()
+			} else if !timerActive {
+				rem := interval - time.Since(lastSend)
+				if rem <= 0 {
+					flush()
+				} else {
+					timer.Reset(rem)
+					timerActive = true
+				}
+			}
+		}
+	}
+}
+
+func isLoopbackBind(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func startPprof(addr, prefix string) func() {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return nil
+	}
+	if !isLoopbackBind(addr) {
+		fmt.Fprintf(os.Stderr, "%s: refusing non-loopback --pprof address %q (use 127.0.0.1:<port>)\n", prefix, addr)
+		return nil
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: pprof listen %s failed: %v\n", prefix, addr, err)
+		return nil
+	}
+	srv := &http.Server{Handler: http.DefaultServeMux}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	fmt.Fprintf(os.Stderr, "%s: pprof listening on http://%s/debug/pprof/\n", prefix, ln.Addr().String())
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
 	}
 }

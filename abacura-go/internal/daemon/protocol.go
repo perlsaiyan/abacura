@@ -13,6 +13,7 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/engine"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/perf"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/tui"
 )
 
@@ -80,6 +81,7 @@ type AttachSnapshot struct {
 	SessionNames  []string                       `json:"session_names"`
 	AIProviders   []string                       `json:"ai_providers"`
 	Layout        string                         `json:"layout"`
+	PerfResetGen  uint64                         `json:"perf_reset_gen,omitempty"`
 	Sessions      map[string]tui.SessionSnapshot `json:"sessions"`
 }
 
@@ -176,6 +178,15 @@ type importWorldParam struct {
 	WorldPath string `json:"world_path"`
 	LocsPath  string `json:"locs_path"`
 	MUDName   string `json:"mud_name"`
+}
+
+type reportTUIPerfParam struct {
+	ResetGen uint64           `json:"reset_gen"`
+	Snapshot perf.TUISnapshot `json:"snapshot"`
+}
+
+type reportTUIPerfResult struct {
+	ResetGen uint64 `json:"reset_gen"`
 }
 
 func encodeRGBA(img *image.RGBA) (string, error) {

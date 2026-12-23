@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // LineContext is passed to triggers and allows gagging or rewriting a line.
@@ -30,14 +31,25 @@ type Trigger struct {
 }
 
 // TriggerManager stores and runs priority-ordered triggers safely across goroutines.
+// Process() reads an immutable copy-on-write snapshot atomically (lock-free, zero-alloc).
 type TriggerManager struct {
-	mu       sync.RWMutex
+	mu       sync.Mutex
 	triggers []*Trigger
+	snap     atomic.Pointer[[]*Trigger]
 	nextID   int
 }
 
 func NewTriggerManager() *TriggerManager {
-	return &TriggerManager{}
+	tm := &TriggerManager{}
+	empty := make([]*Trigger, 0)
+	tm.snap.Store(&empty)
+	return tm
+}
+
+func (tm *TriggerManager) publishLocked() {
+	cp := make([]*Trigger, len(tm.triggers))
+	copy(cp, tm.triggers)
+	tm.snap.Store(&cp)
 }
 
 // Add compiles and registers a trigger, keeping triggers sorted by Priority (ascending).
@@ -74,6 +86,7 @@ func (tm *TriggerManager) Add(t *Trigger) (string, error) {
 	sort.SliceStable(tm.triggers, func(i, j int) bool {
 		return tm.triggers[i].Priority < tm.triggers[j].Priority
 	})
+	tm.publishLocked()
 	return t.ID, nil
 }
 
@@ -84,6 +97,7 @@ func (tm *TriggerManager) Remove(idOrName string) bool {
 	for i, t := range tm.triggers {
 		if t.ID == idOrName || (t.Name != "" && t.Name == idOrName) {
 			tm.triggers = append(tm.triggers[:i], tm.triggers[i+1:]...)
+			tm.publishLocked()
 			return true
 		}
 	}
@@ -104,25 +118,33 @@ func (tm *TriggerManager) RemoveBySource(source string) int {
 		kept = append(kept, t)
 	}
 	tm.triggers = kept
+	if removed > 0 {
+		tm.publishLocked()
+	}
 	return removed
 }
 
 // List returns a snapshot of registered triggers.
 func (tm *TriggerManager) List() []*Trigger {
-	tm.mu.RLock()
-	defer tm.mu.RUnlock()
-	out := make([]*Trigger, len(tm.triggers))
-	copy(out, tm.triggers)
+	ptr := tm.snap.Load()
+	if ptr == nil {
+		return nil
+	}
+	src := *ptr
+	out := make([]*Trigger, len(src))
+	copy(out, src)
 	return out
 }
 
 // Process runs all enabled triggers against ctx in strict priority order.
-// Callbacks are executed outside the lock so triggers may freely add/remove other triggers.
+// Reads an immutable copy-on-write slice atomically (lock-free and zero-allocation
+// on the hot path) so callbacks may freely add or remove triggers without deadlocking.
 func (tm *TriggerManager) Process(ctx *LineContext) int {
-	tm.mu.RLock()
-	snapshot := make([]*Trigger, len(tm.triggers))
-	copy(snapshot, tm.triggers)
-	tm.mu.RUnlock()
+	ptr := tm.snap.Load()
+	if ptr == nil {
+		return 0
+	}
+	snapshot := *ptr
 
 	matched := 0
 	for _, t := range snapshot {

@@ -191,3 +191,84 @@ func TestDaemonMultiClientAttachDetachScrollbackAndMaps(t *testing.T) {
 		t.Fatalf("expected socket file to be removed on srv.Close(), stat err=%v", err)
 	}
 }
+
+func TestDaemonAsyncPanelCacheAndTUIPerfForwarding(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "abacura-perf.sock")
+	cfg := config.DefaultConfig()
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	ses := mgr.CreateSession("pif", config.SessionConfig{MUD: "kallisti", CommandChar: "#"})
+	ses.SetCustomPanel("cata", "right", "Catalaunia", []string{"XP/h: 140M"}, 10, "cata.lua")
+
+	srv := NewServer(mgr, sock, "2.0.0-test", "")
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	c, err := Dial(sock)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer c.Close()
+
+	panelCh := make(chan engine.UIEvent, 16)
+	c.SetEventHandler(func(ev engine.UIEvent) {
+		if ev.Kind == engine.UIEventPanelsUpdated {
+			select {
+			case panelCh <- ev:
+			default:
+			}
+		}
+	})
+	if _, err := c.Attach(); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+
+	// RenderRightPanel must return immediately (non-blocking) and asynchronously populate cache
+	// + emit UIEventPanelsUpdated once the background RPC finishes.
+	t0 := time.Now()
+	_ = c.RenderRightPanel("pif", 26)
+	if elapsed := time.Since(t0); elapsed > 50*time.Millisecond {
+		t.Fatalf("RenderRightPanel should be non-blocking, took %v", elapsed)
+	}
+
+	select {
+	case ev := <-panelCh:
+		if ev.Session != "pif" {
+			t.Fatalf("unexpected panel event session: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for async UIEventPanelsUpdated")
+	}
+
+	if got := c.RenderRightPanel("pif", 26); !strings.Contains(got, "Catalaunia") || !strings.Contains(got, "140M") {
+		t.Fatalf("expected cached right panel to contain Catalaunia stats, got %q", got)
+	}
+
+	// Render a few frames via AppModel (populates local c.perfTUI) and push to daemon.
+	model := tui.NewAppModelWithBackend(c)
+	_ = model.View()
+	_ = model.View()
+	if err := c.ReportTUIPerf(); err != nil {
+		t.Fatalf("ReportTUIPerf: %v", err)
+	}
+	snap := mgr.Perf.Snapshot("pif")
+	if snap.TUI.ViewRender.Count < 2 {
+		t.Fatalf("expected daemon perf collector to receive >=2 remote ViewRender samples, got %+v", snap.TUI)
+	}
+
+	// Resetting daemon perf must propagate to attached client on next ReportTUIPerf()
+	// AND must not overwrite the daemon's freshly reset TUI stats with stale pre-reset counts!
+	mgr.Perf.Reset("pif")
+	if err := c.ReportTUIPerf(); err != nil {
+		t.Fatalf("ReportTUIPerf after reset: %v", err)
+	}
+	if c.PerfTUI().Snapshot().ViewRender.Count != 0 {
+		t.Fatalf("expected attached client local TUI perf to reset after daemon Reset()")
+	}
+	if got := mgr.Perf.Snapshot("pif").TUI.ViewRender.Count; got != 0 {
+		t.Fatalf("expected daemon TUI perf count=0 right after reset (no stale overwrite), got %d", got)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -569,9 +570,11 @@ type PerfSnapshot struct {
 
 // Collector manages per-session and TUI performance metrics across the client.
 type Collector struct {
-	mu       sync.RWMutex
-	sessions map[string]*SessionMetrics
-	tui      *TUIMetrics
+	mu          sync.RWMutex
+	sessions    map[string]*SessionMetrics
+	tui         *TUIMetrics
+	remoteTUI   *TUISnapshot
+	tuiResetGen atomic.Uint64
 }
 
 // NewCollector creates a new performance metrics collector.
@@ -611,14 +614,42 @@ func (c *Collector) TUI() *TUIMetrics {
 	return c.tui
 }
 
+// SetRemoteTUI stores the latest TUI metrics snapshot pushed by an attached remote client
+// so headless daemon `get_perf` / `#perf` reports live frontend render timings.
+func (c *Collector) SetRemoteTUI(snap TUISnapshot) {
+	if c == nil {
+		return
+	}
+	cp := snap
+	c.mu.Lock()
+	c.remoteTUI = &cp
+	c.mu.Unlock()
+}
+
+// TUIResetGen returns the monotonic reset generation counter for TUI metrics.
+func (c *Collector) TUIResetGen() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.tuiResetGen.Load()
+}
+
 // Snapshot returns a combined PerfSnapshot for the named session and TUI.
 func (c *Collector) Snapshot(sessionName string) PerfSnapshot {
 	if c == nil {
 		return PerfSnapshot{}
 	}
+	tuiSnap := c.tui.Snapshot()
+	if tuiSnap.ViewRender.Count == 0 && tuiSnap.MapTileRender.Count == 0 && tuiSnap.MapTextRender.Count == 0 {
+		c.mu.RLock()
+		if c.remoteTUI != nil {
+			tuiSnap = *c.remoteTUI
+		}
+		c.mu.RUnlock()
+	}
 	return PerfSnapshot{
 		Session: c.Session(sessionName).Snapshot(),
-		TUI:     c.tui.Snapshot(),
+		TUI:     tuiSnap,
 	}
 }
 
@@ -631,6 +662,10 @@ func (c *Collector) Reset(sessionName string) {
 		c.Session(sessionName).Reset()
 	}
 	c.tui.Reset()
+	c.mu.Lock()
+	c.remoteTUI = nil
+	c.mu.Unlock()
+	c.tuiResetGen.Add(1)
 }
 
 // FormatReport renders a human-readable `#perf` dashboard separating MUD lag from client overhead.

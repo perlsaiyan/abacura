@@ -46,6 +46,7 @@ const (
 	UIEventImage
 	UIEventOpenSetup
 	UIEventThemeChange
+	UIEventPanelsUpdated
 	UIEventQuit
 )
 

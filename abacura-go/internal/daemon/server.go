@@ -332,12 +332,17 @@ func (s *Server) handleRequest(req Envelope) Envelope {
 				snaps[n] = sn
 			}
 		}
+		var resetGen uint64
+		if s.mgr != nil && s.mgr.Perf != nil {
+			resetGen = s.mgr.Perf.TUIResetGen()
+		}
 		return marshalOK(AttachSnapshot{
 			Config:        s.mgr.Config.Clone(),
 			ActiveSession: s.local.ActiveSession(),
 			SessionNames:  names,
 			AIProviders:   s.local.AIProviders(),
 			Layout:        s.local.LoadLayout(),
+			PerfResetGen:  resetGen,
 			Sessions:      snaps,
 		})
 
@@ -475,6 +480,20 @@ func (s *Server) handleRequest(req Envelope) Envelope {
 			return Envelope{Error: err.Error()}
 		}
 		return marshalOK(map[string]string{"note": note})
+
+	case "report_tui_perf":
+		var p reportTUIPerfParam
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return Envelope{Error: err.Error()}
+		}
+		var resetGen uint64
+		if s.mgr != nil && s.mgr.Perf != nil {
+			resetGen = s.mgr.Perf.TUIResetGen()
+			if p.ResetGen == resetGen {
+				s.mgr.Perf.SetRemoteTUI(p.Snapshot)
+			}
+		}
+		return marshalOK(reportTUIPerfResult{ResetGen: resetGen})
 
 	default:
 		return Envelope{Error: fmt.Sprintf("unknown method %q", req.Method)}

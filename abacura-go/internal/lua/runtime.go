@@ -755,6 +755,9 @@ func (rt *Runtime) registerAPI() {
 			if v, ok := opts.RawGetString("delay").(glua.LNumber); ok {
 				task.Delay = time.Duration(float64(v) * float64(time.Second))
 			}
+			if v, ok := opts.RawGetString("timeout").(glua.LNumber); ok && v > 0 {
+				task.Timeout = time.Duration(float64(v) * float64(time.Second))
+			}
 			if v, ok := opts.RawGetString("exclusive").(glua.LBool); ok {
 				task.Exclusive = bool(v)
 			}
@@ -796,6 +799,9 @@ func (rt *Runtime) registerAPI() {
 				}
 				if v, ok := tv.RawGetString("delay").(glua.LNumber); ok {
 					task.Delay = time.Duration(float64(v) * float64(time.Second))
+				}
+				if v, ok := tv.RawGetString("timeout").(glua.LNumber); ok && v > 0 {
+					task.Timeout = time.Duration(float64(v) * float64(time.Second))
 				}
 				if v, ok := tv.RawGetString("exclusive").(glua.LBool); ok {
 					task.Exclusive = bool(v)

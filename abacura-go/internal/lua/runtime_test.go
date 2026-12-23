@@ -18,6 +18,7 @@ type fakeHost struct {
 	aliases  *automation.AliasManager
 	commands *automation.CommandRegistry
 	tickers  *automation.TickerManager
+	queue    *automation.TaskQueue
 	world    *atlas.World
 	sent     []string
 	outputs  []string
@@ -29,7 +30,7 @@ func newFakeHost() *fakeHost {
 	w := atlas.NewWorld("test", nil)
 	w.UpsertRoom(atlas.Room{Vnum: "100", Name: "Start", Exits: map[string]atlas.Exit{"north": {FromVnum: "100", Direction: "north", ToVnum: "101"}}})
 	w.UpsertRoom(atlas.Room{Vnum: "101", Name: "Goal", Exits: map[string]atlas.Exit{"south": {FromVnum: "101", Direction: "south", ToVnum: "100"}}})
-	return &fakeHost{
+	f := &fakeHost{
 		triggers: automation.NewTriggerManager(),
 		aliases:  automation.NewAliasManager(),
 		commands: automation.NewCommandRegistry(),
@@ -37,6 +38,10 @@ func newFakeHost() *fakeHost {
 		world:    w,
 		kv:       make(map[string]string),
 	}
+	f.queue = automation.NewTaskQueue(func(cmd, tag string) {
+		f.SendRawCommand(cmd)
+	}, nil)
+	return f
 }
 
 func (f *fakeHost) SessionName() string                                    { return "test" }
@@ -66,11 +71,11 @@ func (f *fakeHost) AddTicker(t *automation.Ticker) string                  { ret
 func (f *fakeHost) RemoveTickersBySource(source string) int                { return f.tickers.RemoveBySource(source) }
 func (f *fakeHost) SubscribeEvent(eventType, source string, fn func(any))  {}
 func (f *fakeHost) UnsubscribeEventsBySource(source string) int            { return 0 }
-func (f *fakeHost) EnqueueTask(t automation.Task) uint64                   { return 1 }
-func (f *fakeHost) EnqueueChain(tasks ...automation.Task) []uint64         { return make([]uint64, len(tasks)) }
-func (f *fakeHost) FlushQueue(q string) int                                { return 0 }
-func (f *fakeHost) RemoveQueuedCmd(cmd string) int                         { return 0 }
-func (f *fakeHost) QueueLen() int                                          { return 0 }
+func (f *fakeHost) EnqueueTask(t automation.Task) uint64           { return f.queue.Add(t) }
+func (f *fakeHost) EnqueueChain(tasks ...automation.Task) []uint64 { return f.queue.AddChain(tasks...) }
+func (f *fakeHost) FlushQueue(q string) int                        { return f.queue.Flush(q) }
+func (f *fakeHost) RemoveQueuedCmd(cmd string) int                 { return f.queue.RemoveByCmd(cmd) }
+func (f *fakeHost) QueueLen() int                                  { return len(f.queue.Snapshot().Tasks) }
 func (f *fakeHost) GMCPValue(pkg string) (any, bool)                       { return nil, false }
 func (f *fakeHost) GMCPItems(location string) []map[string]any             { return nil }
 func (f *fakeHost) MSDPValue(variable string) (any, bool)                  { return nil, false }
@@ -264,5 +269,48 @@ func TestLuaUIPanelAPI(t *testing.T) {
 	h.mu.Unlock()
 	if stillThere {
 		t.Fatalf("expected panel:craft to be cleared")
+	}
+}
+
+func TestLuaQueueAddTimeoutAndChainTimeout(t *testing.T) {
+	h := newFakeHost()
+	rt := NewRuntime(h)
+	defer rt.Close()
+
+	if _, err := rt.Eval(`
+		queue.add("heal pif", { q = "heal", priority = 1, dur = 0.65, timeout = 3.0, max_queue = 2 })
+		queue.add_chain({
+			{ cmd = "refresh bif", q = "combat", priority = 2, timeout = 2.5 },
+			{ cmd = "look", q = "nco", timeout = 4.0 },
+		})
+	`); err != nil {
+		t.Fatalf("eval queue timeout: %v", err)
+	}
+
+	snap := h.queue.Snapshot()
+	if len(snap.Tasks) != 3 {
+		t.Fatalf("expected 3 queued tasks, got %d", len(snap.Tasks))
+	}
+	want := map[string]time.Duration{
+		"heal pif":    3 * time.Second,
+		"refresh bif": 2500 * time.Millisecond,
+		"look":        4 * time.Second,
+	}
+	for _, tk := range snap.Tasks {
+		if tk.Timeout != want[tk.Cmd] {
+			t.Fatalf("task %q Timeout = %v, want %v", tk.Cmd, tk.Timeout, want[tk.Cmd])
+		}
+	}
+
+	// Stepping past all timeouts expires every task instead of executing stale commands.
+	h.queue.Step(time.Now().Add(5 * time.Second))
+	if got := len(h.queue.Snapshot().Tasks); got != 0 {
+		t.Fatalf("expected all timed-out tasks to expire, %d remain", got)
+	}
+	h.mu.Lock()
+	sentCount := len(h.sent)
+	h.mu.Unlock()
+	if sentCount != 0 {
+		t.Fatalf("expected 0 stale commands dispatched after timeout, got %v", h.sent)
 	}
 }
