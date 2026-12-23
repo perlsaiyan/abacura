@@ -5,6 +5,8 @@ import (
 	"image"
 	"strings"
 
+	"charm.land/lipgloss/v2"
+
 	"github.com/perlsaiyan/abacura/abacura-go/internal/ai"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
@@ -201,15 +203,68 @@ func (b *LocalBackend) ConfigureAutonomy(session string, mode config.AutonomyMod
 	}
 }
 
+var (
+	customPanelTitleStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#7dcfff"))
+	customPanelKeyStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7"))
+	customPanelValStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#e0e6ff"))
+)
+
+func renderCustomPanels(panels []engine.CustomPanel, width int) string {
+	if len(panels) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, p := range panels {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		title := p.Title
+		if title == "" {
+			title = p.ID
+		}
+		b.WriteString(customPanelTitleStyle.Render(truncatePanelRunes(title, max(6, width))) + "\n")
+		for _, line := range p.Lines {
+			if strings.Contains(line, "\x1b[") {
+				b.WriteString(line + "\n")
+				continue
+			}
+			clamped := truncatePanelRunes(line, max(6, width))
+			if idx := strings.Index(clamped, ": "); idx > 0 && idx <= 12 {
+				b.WriteString(customPanelKeyStyle.Render(clamped[:idx+1]) + " " + customPanelValStyle.Render(clamped[idx+2:]) + "\n")
+			} else {
+				b.WriteString(customPanelValStyle.Render(clamped) + "\n")
+			}
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func truncatePanelRunes(s string, maxW int) string {
+	r := []rune(s)
+	if len(r) <= maxW {
+		return s
+	}
+	if maxW <= 1 {
+		return string(r[:maxW])
+	}
+	return string(r[:maxW-1]) + "…"
+}
+
 func (b *LocalBackend) RenderLeftPanel(session string, width int) string {
 	ses, ok := b.mgr.Session(session)
 	if !ok {
 		return ""
 	}
+	var parts []string
 	if pr, ok := ses.Adapter.(mud.PanelRenderer); ok {
-		return pr.RenderLeftPanel(width)
+		if base := strings.TrimRight(pr.RenderLeftPanel(width), "\n"); base != "" {
+			parts = append(parts, base)
+		}
 	}
-	return ""
+	if custom := renderCustomPanels(ses.CustomPanels("left"), width); custom != "" {
+		parts = append(parts, custom)
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 func (b *LocalBackend) RenderRightPanel(session string, width int) string {
@@ -217,10 +272,16 @@ func (b *LocalBackend) RenderRightPanel(session string, width int) string {
 	if !ok {
 		return ""
 	}
+	var parts []string
 	if pr, ok := ses.Adapter.(mud.PanelRenderer); ok {
-		return pr.RenderRightPanel(width)
+		if base := strings.TrimRight(pr.RenderRightPanel(width), "\n"); base != "" {
+			parts = append(parts, base)
+		}
 	}
-	return ""
+	if custom := renderCustomPanels(ses.CustomPanels("right"), width); custom != "" {
+		parts = append(parts, custom)
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 func (b *LocalBackend) RenderMapText(session, vnum string, w, h int, style atlas.MapStyle, wild bool) string {

@@ -85,6 +85,16 @@ type OutputLine struct {
 	IsClient  bool
 }
 
+// CustomPanel is a script-registered sidebar section (via Lua `ui.panel`).
+type CustomPanel struct {
+	ID     string
+	Side   string // "right" (default) or "left"
+	Title  string
+	Lines  []string
+	Order  int
+	Source string
+}
+
 // Session encapsulates one independent MUD connection, automation stack, Lua VM, and logs.
 type Session struct {
 	Name    string
@@ -122,6 +132,7 @@ type Session struct {
 	evMu         sync.RWMutex
 	evSubs       map[string][]eventSub
 	lastCharName string
+	panels       map[string]CustomPanel
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -284,6 +295,7 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 		maxLines:   maxLines,
 		maxComms:   1000,
 		evSubs:     make(map[string][]eventSub),
+		panels:     make(map[string]CustomPanel),
 		ctx:        sctx,
 		cancel:     scancel,
 	}
@@ -1066,6 +1078,121 @@ func (s *Session) CharName() string {
 
 func (s *Session) CharLevel() int {
 	return s.Vitals().Level
+}
+
+// SetCustomPanel registers or updates a Lua-driven sidebar panel and notifies the TUI.
+func (s *Session) SetCustomPanel(id, side, title string, lines []string, order int, source string) {
+	if id == "" {
+		return
+	}
+	if side != "left" {
+		side = "right"
+	}
+	cpLines := append([]string(nil), lines...)
+	next := CustomPanel{
+		ID:     id,
+		Side:   side,
+		Title:  title,
+		Lines:  cpLines,
+		Order:  order,
+		Source: source,
+	}
+
+	s.mu.Lock()
+	if s.panels == nil {
+		s.panels = make(map[string]CustomPanel)
+	}
+	prev, existed := s.panels[id]
+	changed := !existed || prev.Side != next.Side || prev.Title != next.Title || prev.Order != next.Order || len(prev.Lines) != len(next.Lines)
+	if !changed {
+		for i := range prev.Lines {
+			if prev.Lines[i] != next.Lines[i] {
+				changed = true
+				break
+			}
+		}
+	}
+	s.panels[id] = next
+	s.mu.Unlock()
+
+	if changed && s.Manager != nil {
+		s.Manager.emitUI(UIEvent{
+			Kind:      UIEventStateChange,
+			Session:   s.Name,
+			Connected: s.IsConnected(),
+			Vitals:    s.Vitals(),
+		})
+	}
+}
+
+// ClearCustomPanel removes a custom sidebar panel by ID.
+func (s *Session) ClearCustomPanel(id string) {
+	s.mu.Lock()
+	_, existed := s.panels[id]
+	if existed {
+		delete(s.panels, id)
+	}
+	s.mu.Unlock()
+
+	if existed && s.Manager != nil {
+		s.Manager.emitUI(UIEvent{
+			Kind:      UIEventStateChange,
+			Session:   s.Name,
+			Connected: s.IsConnected(),
+			Vitals:    s.Vitals(),
+		})
+	}
+}
+
+// ClearCustomPanelsBySource removes all custom panels owned by a Lua script source.
+func (s *Session) ClearCustomPanelsBySource(source string) int {
+	if source == "" {
+		return 0
+	}
+	removed := 0
+	s.mu.Lock()
+	for id, p := range s.panels {
+		if p.Source == source {
+			delete(s.panels, id)
+			removed++
+		}
+	}
+	s.mu.Unlock()
+
+	if removed > 0 && s.Manager != nil {
+		s.Manager.emitUI(UIEvent{
+			Kind:      UIEventStateChange,
+			Session:   s.Name,
+			Connected: s.IsConnected(),
+			Vitals:    s.Vitals(),
+		})
+	}
+	return removed
+}
+
+// CustomPanels returns a sorted snapshot of custom panels for the requested side ("left" or "right").
+func (s *Session) CustomPanels(side string) []CustomPanel {
+	if side != "left" {
+		side = "right"
+	}
+	s.mu.RLock()
+	out := make([]CustomPanel, 0, len(s.panels))
+	for _, p := range s.panels {
+		if p.Side == side {
+			cp := p
+			cp.Lines = append([]string(nil), p.Lines...)
+			out = append(out, cp)
+		}
+	}
+	s.mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Order != out[j].Order {
+			return out[i].Order < out[j].Order
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 func (s *Session) checkCharChanged() {

@@ -54,6 +54,9 @@ type Host interface {
 	CurrentRoomContext() string
 	CharName() string
 	CharLevel() int
+	SetCustomPanel(id, side, title string, lines []string, order int, source string)
+	ClearCustomPanel(id string)
+	ClearCustomPanelsBySource(source string) int
 }
 
 // Runtime wraps a sandboxed per-session gopher-lua state with hot-reload and live REPL.
@@ -531,6 +534,7 @@ func (rt *Runtime) cleanupSource(source string) {
 	rt.host.RemoveCommandsBySource(source)
 	rt.host.RemoveTickersBySource(source)
 	rt.host.UnsubscribeEventsBySource(source)
+	rt.host.ClearCustomPanelsBySource(source)
 }
 
 func (rt *Runtime) registerAPI() {
@@ -1087,6 +1091,57 @@ func (rt *Runtime) registerAPI() {
 		return 1
 	}))
 	L.SetGlobal("atlas", atlasTbl)
+
+	// ui.* — custom sidebar panels rendered in both standalone and daemon/attach TUIs.
+	uiTbl := L.NewTable()
+	uiTbl.RawSetString("panel", L.NewFunction(func(L *glua.LState) int {
+		id := strings.TrimSpace(L.CheckString(1))
+		if id == "" {
+			return 0
+		}
+		title := L.CheckString(2)
+		var lines []string
+		lv := L.Get(3)
+		switch v := lv.(type) {
+		case *glua.LTable:
+			n := v.MaxN()
+			for i := 1; i <= n; i++ {
+				item := v.RawGetInt(i)
+				if item != glua.LNil {
+					lines = append(lines, item.String())
+				}
+			}
+		case glua.LString:
+			if s := string(v); s != "" {
+				lines = strings.Split(s, "\n")
+			}
+		}
+		side := "right"
+		order := 50
+		if opts, ok := L.Get(4).(*glua.LTable); ok {
+			if sv := opts.RawGetString("side"); sv != glua.LNil {
+				s := strings.ToLower(strings.TrimSpace(sv.String()))
+				if s == "left" || s == "right" {
+					side = s
+				}
+			}
+			if ov := opts.RawGetString("order"); ov != glua.LNil {
+				if n, ok := ov.(glua.LNumber); ok {
+					order = int(n)
+				}
+			}
+		}
+		rt.host.SetCustomPanel(id, side, title, lines, order, rt.currentSource)
+		return 0
+	}))
+	uiTbl.RawSetString("clear_panel", L.NewFunction(func(L *glua.LState) int {
+		id := strings.TrimSpace(L.CheckString(1))
+		if id != "" {
+			rt.host.ClearCustomPanel(id)
+		}
+		return 0
+	}))
+	L.SetGlobal("ui", uiTbl)
 }
 
 // GoToLua recursively converts Go JSON/MSDP values into Lua values.

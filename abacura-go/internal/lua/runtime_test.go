@@ -90,6 +90,20 @@ func (f *fakeHost) World() *atlas.World        { return f.world }
 func (f *fakeHost) CurrentRoomContext() string { return "100" }
 func (f *fakeHost) CharName() string           { return "Krug" }
 func (f *fakeHost) CharLevel() int             { return 50 }
+func (f *fakeHost) SetCustomPanel(id, side, title string, lines []string, order int, source string) {
+	f.mu.Lock()
+	if f.kv == nil {
+		f.kv = make(map[string]string)
+	}
+	f.kv["panel:"+id] = side + "|" + title + "|" + strings.Join(lines, ";")
+	f.mu.Unlock()
+}
+func (f *fakeHost) ClearCustomPanel(id string) {
+	f.mu.Lock()
+	delete(f.kv, "panel:"+id)
+	f.mu.Unlock()
+}
+func (f *fakeHost) ClearCustomPanelsBySource(source string) int { return 0 }
 
 func TestLuaSandboxREPLAndHotReload(t *testing.T) {
 	h := newFakeHost()
@@ -223,4 +237,32 @@ func TestInputReentrantNoDeadlock(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("expected re-entrant cmd_b to execute and send 'got:hello', sent=%v", h.sent)
+}
+
+func TestLuaUIPanelAPI(t *testing.T) {
+	h := newFakeHost()
+	rt := NewRuntime(h)
+	defer rt.Close()
+
+	if _, err := rt.Eval(`
+		ui.panel("craft", "Crafting", {"Mode: carve", "Left: 42 · ETA 13m"}, { side = "right", order = 10 })
+	`); err != nil {
+		t.Fatalf("eval ui.panel: %v", err)
+	}
+	h.mu.Lock()
+	got := h.kv["panel:craft"]
+	h.mu.Unlock()
+	if got != "right|Crafting|Mode: carve;Left: 42 · ETA 13m" {
+		t.Fatalf("unexpected panel payload: %q", got)
+	}
+
+	if _, err := rt.Eval(`ui.clear_panel("craft")`); err != nil {
+		t.Fatalf("eval ui.clear_panel: %v", err)
+	}
+	h.mu.Lock()
+	_, stillThere := h.kv["panel:craft"]
+	h.mu.Unlock()
+	if stillThere {
+		t.Fatalf("expected panel:craft to be cleared")
+	}
 }
