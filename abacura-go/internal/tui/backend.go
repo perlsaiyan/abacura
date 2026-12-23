@@ -22,6 +22,7 @@ import (
 type SessionSnapshot struct {
 	Name       string                  `json:"name"`
 	Connected  bool                    `json:"connected"`
+	PasswordOn bool                    `json:"password_on"`
 	Vitals     mud.GenericVitals       `json:"vitals"`
 	Queue      automation.TaskSnapshot `json:"queue"`
 	MapStyle   atlas.MapStyle          `json:"map_style"`
@@ -114,6 +115,7 @@ func (b *LocalBackend) SessionSnapshot(name string) (SessionSnapshot, bool) {
 	snap := SessionSnapshot{
 		Name:       ses.Name,
 		Connected:  ses.IsConnected(),
+		PasswordOn: ses.IsPasswordMode(),
 		Vitals:     ses.Vitals(),
 		Queue:      ses.Queue.Snapshot(),
 		MapStyle:   ses.MapStyle(),

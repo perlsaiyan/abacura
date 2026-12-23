@@ -210,6 +210,7 @@ func NewAppModelWithBackend(backend Backend) *AppModel {
 	for _, name := range backend.SessionNames() {
 		m.ensureView(name)
 	}
+	m.syncPasswordMode()
 	m.relayout()
 	return m
 }
@@ -285,6 +286,7 @@ func (m *AppModel) ensureView(name string) *sessionView {
 	}
 	if snap, ok := m.backend.SessionSnapshot(name); ok {
 		sv.connected = snap.Connected
+		sv.passwordMode = snap.PasswordOn
 		sv.vitals = snap.Vitals
 		sv.queue = snap.Queue
 		if snap.MapStyle != "" && snap.MapStyle != atlas.MapStyleAuto {

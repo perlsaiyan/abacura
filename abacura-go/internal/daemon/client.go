@@ -226,6 +226,11 @@ func (c *Client) applyWireEvent(we *WireEvent) {
 		}
 	case engine.UIEventStateChange:
 		c.stateSeq[ev.Session]++
+	case engine.UIEventPasswordMode:
+		if sn, ok := c.snapshots[ev.Session]; ok {
+			sn.PasswordOn = ev.PasswordOn
+			c.snapshots[ev.Session] = sn
+		}
 	case engine.UIEventLine:
 		if ev.Session != "" && ev.Session != c.active {
 			c.unread[ev.Session]++
