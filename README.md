@@ -8,11 +8,15 @@
 
 ## Highlights (`abacura-go`)
 
-- **Fast Bubble Tea v2 TUI:** Multi-session tabs (`Ctrl+PgUp`/`Ctrl+PgDn`, `Shift+Tab`, `Ctrl+1..9`, clickable tabs), resizable sidebars, in-TUI Settings modal (`F9` / `#setup`), and 8 built-in color themes (`#theme`, Catppuccin Mocha default with native OSC 10/11 background).
+- **Fast Bubble Tea v2 TUI & Client-Server Daemon Mode:**
+  - Run standalone or split into a persistent headless background daemon (`abacura daemon`) with an attachable native TUI (`abacura attach`) over a local Unix domain socket (`~/.local/share/abacura/abacura.sock`) — no `herdr`/tmux required, multiple simultaneous TUI clients supported, native Kitty/Sixel map graphics, and clean `Ctrl+Q` detach without dropping MUD sessions.
+  - Multi-session tabs (`Ctrl+PgUp`/`Ctrl+PgDn`, `Shift+Tab`, `Ctrl+1..9`, clickable tabs), resizable sidebars & F4 Comms panel, in-TUI Settings modal (`F9` / `#setup`), and 8 built-in color themes (`#theme`, Catppuccin Mocha default with native OSC 10/11 background).
 - **Atlas Mapping & Graphical Minimap:**
-  - Shared SQLite-backed world graph (`~/.local/share/abacura/abacura.db`) with instant A*/Dijkstra pathfinding (`#travel`, `atlas.find_path`).
-  - Crisp pixel-art Kitty Graphics / Sixel / Unicode halfblock tiles in both the sidebar and full-screen Big Map (`F8`) with zoom (`+`/`-`) and click-to-pathfind.
+  - Shared SQLite-backed world graph (`~/.local/share/abacura/abacura.db`) with instant A*/Dijkstra pathfinding (`#travel`, `#goto`, `#wildloc`, `#wildgoto <E> <N>`, `atlas.find_path`).
+  - Crisp pixel-art Kitty Graphics / Sixel / Unicode halfblock tiles in both the sidebar and full-screen Big Map (`F8`) with zoom (`+`/`-`), seamless Wilderness biome blending, persistent async Wilderness radar terrain cache, and click-to-pathfind.
   - **Virtual-VNUM & ASCII Minimap-Fingerprinted Mapper** for special no-VNUM (`?`) zones (e.g., Catalaunia), with `scan` neighbor pre-mapping and automatic re-localization after restarts.
+- **Built-in Latency & Performance Profiler (`#perf` + `get_perf` MCP tool):**
+  - Separates MUD server/network latency (Idle RTT vs Queued RTT & server `QUEUE` depth) from client-side task queue wait times, Lua trigger/ticker/lock-wait timings, and TUI/map render timings.
 - **Sandboxed Lua Automation (`~/.config/abacura/scripts/`):**
   - Auto-loaded & hot-reloaded via `fsnotify` on save — keep personal player automation cleanly outside the core repo.
   - Triggers, aliases, commands, timers (`every`/`after`), priority task queues (`priority`/`heal`/`combat`/`move`/`nco`/`any`), character-scoped SQLite KV (`state.char_get`/`char_set`), and MUD telemetry (`char.*`, `room.*`, `atlas.*`, `session.gmcp`/`msdp`/`items`).
@@ -54,12 +58,22 @@ go test -race ./...
 
 # Auto-connect all sessions marked auto_connect = true:
 ./abacura-go/bin/abacura --start-all
+
+# Client-server daemon mode (keeps MUD sessions + Lua + MCP alive in the background):
+./abacura-go/bin/abacura daemon --start-all --mcp
+./abacura-go/bin/abacura attach        # Attach native TUI (Ctrl+Q detaches cleanly!)
+./abacura-go/bin/abacura status        # Inspect running daemon & sessions
+./abacura-go/bin/abacura stop          # Gracefully shut down daemon
 ```
 
 #### CLI Flags & Subcommands
 
 | Flag / Subcommand | Description |
 |---|---|
+| `abacura daemon [flags]` | Run persistent headless daemon (MUD sessions, Lua, Atlas, MCP) on Unix socket |
+| `abacura attach [--socket]` | Attach native Bubble Tea v2 TUI to the running daemon (`Ctrl+Q` detaches) |
+| `abacura status [--socket]` | Print running daemon PID, uptime, MCP URL, attached clients & session summary |
+| `abacura stop [--socket]` | Gracefully shut down the running daemon |
 | `--config <path>` | Path to `config.toml` (default: `~/.config/abacura/config.toml`) |
 | `--start <s1,s2>` | Comma-separated session names to connect on startup |
 | `--start-all` | Connect all sessions with `auto_connect = true` |
@@ -91,6 +105,8 @@ Secrets (MUD passwords, LLM API keys) can be stored in `~/.config/abacura/.env` 
 | `#theme [name]` | Live-switch color theme (`mocha`, `macchiato`, `frappe`, `tokyo`, `gruvbox`, `nord`, `rose-pine`, `terminal`) |
 | `#connect <name>` | Connect a configured session |
 | `#switch [<char>\|list\|menu]` | In-session Kallisti account character switcher |
+| `#perf [lua\|queues\|tui\|mud\|reset]` | Show client vs MUD latency, queue wait, Lua & TUI render timings |
+| `#wildloc` / `#wildgoto <E> <N>\|outpost\|cr\|stop` | Share Wilderness coordinates & A* route avoiding impassable terrain |
 | `#ai mode <read-only\|confirm\|autonomous>` | Change live AI / MCP autonomy policy for the current session |
 | `#help` | List all built-in and Lua-registered commands |
 

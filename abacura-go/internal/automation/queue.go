@@ -40,9 +40,9 @@ type Task struct {
 	Exclusive      bool
 	MaxServerQueue int // if > 0, wait until server-side command queue depth < MaxServerQueue
 	QueuedAt       time.Time
-	InsertCheck func() bool
-	WaitPrior   *Task
-	Inserted    bool
+	InsertCheck    func() bool `json:"-"`
+	WaitPrior      *Task       `json:"-"`
+	Inserted       bool
 	Tag         string // e.g., "user", "lua", "ai"
 }
 

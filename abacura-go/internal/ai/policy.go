@@ -29,7 +29,7 @@ type PendingAction struct {
 	Payload   string
 	Summary   string
 	CreatedAt time.Time
-	Execute   func() error
+	Execute   func() error `json:"-"`
 }
 
 type sessionPolicy struct {

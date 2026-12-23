@@ -10,6 +10,26 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
+// Clone returns a shallow-safe copy of Config without copying its internal mutex.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return DefaultConfig()
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	cp := &Config{
+		FilePath: c.FilePath,
+		Global:   c.Global,
+		AI:       c.AI,
+		MCP:      c.MCP,
+		Sessions: make(map[string]SessionConfig, len(c.Sessions)),
+	}
+	for k, v := range c.Sessions {
+		cp.Sessions[k] = v
+	}
+	return cp
+}
+
 // AutonomyMode controls what actions AI/MCP may perform on a session.
 type AutonomyMode string
 

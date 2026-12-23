@@ -4,11 +4,15 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/daemon"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/engine"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/mcp"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/migrate"
@@ -16,11 +20,23 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/tui"
 )
 
-const version = "2.0.0-beta.1"
+const version = "2.0.0-beta.2"
 
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "daemon":
+			runDaemon(os.Args[2:])
+			return
+		case "attach":
+			runAttach(os.Args[2:])
+			return
+		case "status":
+			runStatus(os.Args[2:])
+			return
+		case "stop":
+			runStop(os.Args[2:])
+			return
 		case "import":
 			runImport(os.Args[2:])
 			return
@@ -115,33 +131,232 @@ func main() {
 		}
 	})
 
-	var toStart []string
-	if *startAll {
-		toStart = append(toStart, cfg.AutoConnectSessions()...)
-	}
-	if *startSession != "" {
-		for _, part := range strings.Split(*startSession, ",") {
-			if name := strings.TrimSpace(part); name != "" {
-				toStart = append(toStart, name)
-			}
-		}
-	}
-	if len(toStart) > 0 {
-		go func(names []string) {
-			for _, name := range names {
-				if _, err := mgr.Connect(name, "", 0, false); err != nil {
-					if nullSes, ok := mgr.Session("null"); ok {
-						nullSes.OutputClient(fmt.Sprintf("# Auto-start failed for %q: %v", name, err))
-					}
-				}
-			}
-		}(toStart)
-	}
+	startConfiguredSessions(mgr, cfg, *startAll, *startSession)
 
 	if _, err := prog.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "abacura: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func startConfiguredSessions(mgr *engine.Manager, cfg *config.Config, startAll bool, startSession string) {
+	var toStart []string
+	if startAll {
+		toStart = append(toStart, cfg.AutoConnectSessions()...)
+	}
+	if startSession != "" {
+		for _, part := range strings.Split(startSession, ",") {
+			if name := strings.TrimSpace(part); name != "" {
+				toStart = append(toStart, name)
+			}
+		}
+	}
+	if len(toStart) == 0 {
+		return
+	}
+	go func(names []string) {
+		for _, name := range names {
+			if _, err := mgr.Connect(name, "", 0, false); err != nil {
+				if nullSes, ok := mgr.Session("null"); ok {
+					nullSes.OutputClient(fmt.Sprintf("# Auto-start failed for %q: %v", name, err))
+				}
+			}
+		}
+	}(toStart)
+}
+
+func runDaemon(args []string) {
+	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "Path to config.toml (default: ~/.config/abacura/config.toml)")
+	sockPath := fs.String("socket", "", "Unix domain socket path (default: ~/.local/share/abacura/abacura.sock)")
+	startSession := fs.String("start", "", "Comma-separated session name(s) to auto-connect")
+	startAll := fs.Bool("start-all", false, "Auto-connect all sessions marked auto_connect = true")
+	enableMCP := fs.Bool("mcp", false, "Enable the local 127.0.0.1 Streamable HTTP MCP server")
+	mcpAddr := fs.String("mcp-addr", "", "Override local MCP bind address")
+	_ = fs.Parse(args)
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "abacura daemon: %v\n", err)
+		os.Exit(1)
+	}
+	if *enableMCP {
+		cfg.MCP.Enabled = true
+	}
+	if *mcpAddr != "" {
+		cfg.MCP.BindAddr = *mcpAddr
+	}
+
+	store, err := storage.Open(cfg.DBPath(), cfg.Global.RingSize)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "abacura daemon: open database: %v\n", err)
+		os.Exit(1)
+	}
+
+	mgr := engine.NewManager(cfg, store, nil)
+	defer mgr.Shutdown()
+
+	var mcpSrv *mcp.Server
+	mcpURL := ""
+	if cfg.MCP.Enabled {
+		mcpSrv, err = mcp.NewServer(mgr.AI, cfg.MCP.BindAddr, cfg.MCP.AuthToken)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "abacura daemon: mcp init: %v\n", err)
+			os.Exit(1)
+		}
+		if err := mcpSrv.Start(); err != nil {
+			fmt.Fprintf(os.Stderr, "abacura daemon: mcp start: %v\n", err)
+			os.Exit(1)
+		}
+		mcpURL = mcpSrv.URL()
+		defer func() { _ = mcpSrv.Close() }()
+	}
+
+	srv := daemon.NewServer(mgr, *sockPath, version, mcpURL)
+	if err := srv.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "abacura daemon: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() { _ = srv.Close() }()
+
+	if nullSes, ok := mgr.Session("null"); ok {
+		msg := fmt.Sprintf("Abacura Go Daemon v%s listening on %s", version, srv.SocketPath())
+		if mcpURL != "" {
+			msg += fmt.Sprintf("\n# Local MCP server listening on %s", mcpURL)
+		}
+		nullSes.OutputClient(msg)
+	}
+
+	fmt.Fprintf(os.Stderr, "abacura daemon v%s (pid=%d) listening on %s\n", version, os.Getpid(), srv.SocketPath())
+	if mcpURL != "" {
+		fmt.Fprintf(os.Stderr, "abacura daemon: MCP listening on %s\n", mcpURL)
+	}
+	fmt.Fprintf(os.Stderr, "abacura daemon: run `abacura attach` to open the TUI, or `abacura stop` to shut down.\n")
+
+	startConfiguredSessions(mgr, cfg, *startAll, *startSession)
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	select {
+	case sig := <-sigCh:
+		fmt.Fprintf(os.Stderr, "abacura daemon: received %v, shutting down cleanly...\n", sig)
+	case <-srv.ShutdownChan():
+		fmt.Fprintf(os.Stderr, "abacura daemon: shutdown requested via RPC, stopping cleanly...\n")
+	}
+}
+
+func runAttach(args []string) {
+	fs := flag.NewFlagSet("attach", flag.ExitOnError)
+	sockPath := fs.String("socket", "", "Unix domain socket path (default: ~/.local/share/abacura/abacura.sock)")
+	_ = fs.Parse(args)
+
+	client, err := daemon.Dial(*sockPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "abacura attach: %v\n(hint: start the daemon first with `abacura daemon --start-all --mcp`)\n", err)
+		os.Exit(1)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.Attach(); err != nil {
+		fmt.Fprintf(os.Stderr, "abacura attach: %v\n", err)
+		os.Exit(1)
+	}
+
+	model := tui.NewAppModelWithBackend(client)
+	prog := tea.NewProgram(model)
+
+	uiEvents := make(chan engine.UIEvent, 2048)
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-client.Closed():
+				prog.Send(tui.EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventQuit}})
+				return
+			case ev := <-uiEvents:
+				prog.Send(tui.EngineMsg{Event: ev})
+			}
+		}
+	}()
+	defer close(done)
+
+	client.SetEventHandler(func(ev engine.UIEvent) {
+		select {
+		case uiEvents <- ev:
+		default:
+		}
+	})
+
+	if _, err := prog.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "abacura attach: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runStatus(args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	sockPath := fs.String("socket", "", "Unix domain socket path (default: ~/.local/share/abacura/abacura.sock)")
+	_ = fs.Parse(args)
+
+	client, err := daemon.Dial(*sockPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "abacura status: daemon not running (%v)\n", err)
+		os.Exit(1)
+	}
+	defer func() { _ = client.Close() }()
+
+	st, err := client.Status()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "abacura status: %v\n", err)
+		os.Exit(1)
+	}
+
+	uptime := time.Duration(st.UptimeSec * float64(time.Second)).Round(time.Second)
+	fmt.Printf("Abacura Daemon v%s (pid=%d, uptime=%s, attached=%d)\n", st.Version, st.PID, uptime, st.AttachedClients)
+	fmt.Printf("  Socket: %s\n", st.SocketPath)
+	if st.MCPURL != "" {
+		fmt.Printf("  MCP:    %s\n", st.MCPURL)
+	}
+	fmt.Printf("  Sessions (%d):\n", len(st.Sessions))
+	for _, s := range st.Sessions {
+		conn := "offline"
+		if s.Connected {
+			conn = "online"
+		}
+		combat := ""
+		if s.InCombat {
+			combat = " [COMBAT]"
+		}
+		room := s.RoomName
+		if s.RoomVnum != "" {
+			room = fmt.Sprintf("[%s] %s", s.RoomVnum, s.RoomName)
+		}
+		fmt.Printf("    %-14s %-7s HP:%d/%d MP:%d/%d  %s%s\n",
+			s.Name, conn, s.HP, s.HPMax, s.MP, s.MPMax, room, combat)
+	}
+}
+
+func runStop(args []string) {
+	fs := flag.NewFlagSet("stop", flag.ExitOnError)
+	sockPath := fs.String("socket", "", "Unix domain socket path (default: ~/.local/share/abacura/abacura.sock)")
+	_ = fs.Parse(args)
+
+	client, err := daemon.Dial(*sockPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "abacura stop: daemon not running (%v)\n", err)
+		os.Exit(1)
+	}
+	defer func() { _ = client.Close() }()
+
+	if err := client.RequestShutdown(); err != nil {
+		fmt.Fprintf(os.Stderr, "abacura stop: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("Abacura daemon shutdown requested.")
 }
 
 func runImport(args []string) {

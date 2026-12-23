@@ -108,8 +108,8 @@ func (f *formField) cycle(delta int) {
 
 // SettingsModal provides a full zero-file-editing in-TUI configuration wizard (F9 / #setup).
 type SettingsModal struct {
-	mgr    *engine.Manager
-	styles Styles
+	backend Backend
+	styles  Styles
 
 	activeTab settingsTab
 	focusIdx  int
@@ -124,8 +124,12 @@ type SettingsModal struct {
 }
 
 func NewSettingsModal(mgr *engine.Manager, styles Styles) *SettingsModal {
+	return NewSettingsModalWithBackend(NewLocalBackend(mgr), styles)
+}
+
+func NewSettingsModalWithBackend(backend Backend, styles Styles) *SettingsModal {
 	sm := &SettingsModal{
-		mgr:       mgr,
+		backend:   backend,
 		styles:    styles,
 		activeTab: tabSessions,
 	}
@@ -135,8 +139,9 @@ func NewSettingsModal(mgr *engine.Manager, styles Styles) *SettingsModal {
 }
 
 func (sm *SettingsModal) refreshSessionList(selectName string) {
-	names := make([]string, 0, len(sm.mgr.Config.Sessions))
-	for name := range sm.mgr.Config.Sessions {
+	cfg := sm.backend.Config()
+	names := make([]string, 0, len(cfg.Sessions))
+	for name := range cfg.Sessions {
 		names = append(names, name)
 	}
 	sort.Strings(names)
@@ -181,7 +186,7 @@ func (sm *SettingsModal) buildSessionFields() {
 	}
 	if sm.sessionIdx > 0 && sm.sessionIdx < len(sm.sessionList) {
 		name = sm.sessionList[sm.sessionIdx]
-		if existing, ok := sm.mgr.Config.Session(name); ok {
+		if existing, ok := sm.backend.Config().Session(name); ok {
 			sc = existing
 		}
 	}
@@ -213,7 +218,7 @@ func (sm *SettingsModal) buildSessionFields() {
 }
 
 func (sm *SettingsModal) buildAIMCPFields() {
-	cfg := sm.mgr.Config
+	cfg := sm.backend.Config()
 	kind := "anthropic"
 	model := "claude-sonnet-4-20250514"
 	baseURL := ""
@@ -233,7 +238,7 @@ func (sm *SettingsModal) buildAIMCPFields() {
 	}
 
 	sm.fields = []formField{
-		newBoolField("ai_enabled", "Enable AI Copilot", cfg.AI.Enabled || len(sm.mgr.AI.Router.ProviderNames()) > 0, "Space/←/→ to toggle"),
+		newBoolField("ai_enabled", "Enable AI Copilot", cfg.AI.Enabled || len(sm.backend.AIProviders()) > 0, "Space/←/→ to toggle"),
 		newChoiceField("ai_kind", "AI Provider", []string{"anthropic", "gemini", "openai", "ollama"}, kind, "Space/←/→ to pick provider"),
 		newTextField("ai_model", "Model Name", model, "claude-sonnet-4-20250514 / gemini-2.5-flash / llama3.2", "model identifier"),
 		newTextField("ai_base_url", "Custom Base URL", baseURL, "blank for default (or http://127.0.0.1:11434/v1)", "for Ollama / OpenRouter / proxies"),
@@ -245,7 +250,7 @@ func (sm *SettingsModal) buildAIMCPFields() {
 }
 
 func (sm *SettingsModal) buildGeneralFields() {
-	g := sm.mgr.Config.Global
+	g := sm.backend.Config().Global
 	activeTheme, _ := ResolveTheme(g.Theme)
 	sm.fields = []formField{
 		newChoiceField("theme", "Color Theme", ThemeNames(), activeTheme.Name, "TUI palette (mocha=Catppuccin Mocha, terminal=inherit)"),
@@ -356,7 +361,7 @@ func (sm *SettingsModal) Update(msg tea.Msg) (closed bool, connectSession string
 		case "ctrl+d":
 			if sm.activeTab == tabSessions && sm.sessionIdx > 0 && sm.sessionIdx < len(sm.sessionList) {
 				delName := sm.sessionList[sm.sessionIdx]
-				if err := sm.mgr.Config.DeleteSession(delName); err != nil {
+				if err := sm.backend.Config().DeleteSession(delName); err != nil {
 					sm.setStatus("Delete failed: "+err.Error(), true)
 				} else {
 					sm.refreshSessionList("")
@@ -498,7 +503,7 @@ func (sm *SettingsModal) saveSessionForm() string {
 		return ""
 	}
 
-	sc, _ := sm.mgr.Config.Session(name)
+	sc, _ := sm.backend.Config().Session(name)
 	sc.Host = host
 	sc.Port = port
 	sc.TLS = sm.fieldBool("tls")
@@ -517,7 +522,7 @@ func (sm *SettingsModal) saveSessionForm() string {
 			envKey = sessionPasswordEnvKey(name)
 		}
 		sc.PasswordEnv = envKey
-		if err := sm.mgr.Config.SaveSecret(envKey, pw); err != nil {
+		if err := sm.backend.Config().SaveSecret(envKey, pw); err != nil {
 			sm.setStatus("Failed saving password to .env: "+err.Error(), true)
 			return ""
 		}
@@ -525,21 +530,19 @@ func (sm *SettingsModal) saveSessionForm() string {
 		sc.PasswordEnv = "MUD_PASSWORD"
 	}
 
-	if err := sm.mgr.Config.SaveSession(name, sc); err != nil {
+	if err := sm.backend.Config().SaveSession(name, sc); err != nil {
 		sm.setStatus("Save failed: "+err.Error(), true)
 		return ""
 	}
-	if sm.mgr.AI != nil {
-		sm.mgr.AI.Guardrails.ConfigureSession(name, sc.Autonomy, sc.RateLimitPerSec, sc.BlockedCommands)
-	}
+	sm.backend.ConfigureAutonomy(name, sc.Autonomy, sc.RateLimitPerSec, sc.BlockedCommands)
 	sm.refreshSessionList(name)
 	sm.buildFields()
-	sm.setStatus(fmt.Sprintf("Saved session %q to %s (press F2 to Save & Connect!).", name, sm.mgr.Config.FilePath), false)
+	sm.setStatus(fmt.Sprintf("Saved session %q to %s (press F2 to Save & Connect!).", name, sm.backend.Config().FilePath), false)
 	return name
 }
 
 func (sm *SettingsModal) saveAIMCPForm() {
-	cfg := sm.mgr.Config
+	cfg := sm.backend.Config()
 	kind := sm.fieldVal("ai_kind")
 	model := sm.fieldVal("ai_model")
 	baseURL := sm.fieldVal("ai_base_url")
@@ -598,12 +601,12 @@ func (sm *SettingsModal) saveAIMCPForm() {
 		sm.setStatus("Save failed: "+err.Error(), true)
 		return
 	}
-	sm.mgr.ReloadAI()
-	sm.setStatus(fmt.Sprintf("Saved AI/MCP config and hot-reloaded AI router (providers: %s).", strings.Join(sm.mgr.AI.Router.ProviderNames(), ", ")), false)
+	sm.backend.ReloadAI()
+	sm.setStatus(fmt.Sprintf("Saved AI/MCP config and hot-reloaded AI router (providers: %s).", strings.Join(sm.backend.AIProviders(), ", ")), false)
 }
 
 func (sm *SettingsModal) saveGeneralForm() {
-	cfg := sm.mgr.Config
+	cfg := sm.backend.Config()
 	if th := sm.fieldVal("theme"); th != "" {
 		cfg.Global.Theme = th
 		if resolved, ok := ResolveTheme(th); ok {
@@ -635,27 +638,17 @@ func (sm *SettingsModal) saveGeneralForm() {
 		}
 		notes = append(notes, fmt.Sprintf("imported %d sessions", n))
 	}
-	if p := config.ExpandPath(sm.fieldVal("imp_world")); p != "" && sm.mgr.Store != nil {
-		stats, err := migrate.ImportLegacyWorld(p, sm.mgr.Store, "kallisti")
+	worldP := config.ExpandPath(sm.fieldVal("imp_world"))
+	locsP := config.ExpandPath(sm.fieldVal("imp_locs"))
+	if worldP != "" || locsP != "" {
+		note, err := sm.backend.ImportLegacyWorld(worldP, locsP, "kallisti")
 		if err != nil {
-			sm.setStatus("Import world.db failed: "+err.Error(), true)
+			sm.setStatus("Import failed: "+err.Error(), true)
 			return
 		}
-		if w := sm.mgr.WorldFor("kallisti"); w != nil {
-			_, _ = w.LoadFromDB()
+		if note != "" {
+			notes = append(notes, note)
 		}
-		notes = append(notes, fmt.Sprintf("imported %d rooms/%d exits", stats.Rooms, stats.Exits))
-	}
-	if p := config.ExpandPath(sm.fieldVal("imp_locs")); p != "" && sm.mgr.Store != nil {
-		n, err := migrate.ImportLegacyLocations(p, sm.mgr.Store, "kallisti")
-		if err != nil {
-			sm.setStatus("Import locations.toml failed: "+err.Error(), true)
-			return
-		}
-		if w := sm.mgr.WorldFor("kallisti"); w != nil {
-			_, _ = w.LoadFromDB()
-		}
-		notes = append(notes, fmt.Sprintf("imported %d locations", n))
 	}
 
 	sm.setStatus(strings.Join(notes, " · "), false)
@@ -666,7 +659,7 @@ func (sm *SettingsModal) View(width, height int) tea.View {
 	var b strings.Builder
 
 	title := sm.styles.SidebarTitle.Render("Abacura Setup & Settings") + "  " +
-		sm.styles.Muted.Render(sm.mgr.Config.FilePath)
+		sm.styles.Muted.Render(sm.backend.Config().FilePath)
 	b.WriteString(title + "\n")
 
 	// Section Tabs

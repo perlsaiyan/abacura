@@ -101,9 +101,9 @@ type persistedLayout struct {
 
 // AppModel is the root Bubble Tea v2 model for Abacura.
 type AppModel struct {
-	mgr    *engine.Manager
-	theme  Theme
-	styles Styles
+	backend Backend
+	theme   Theme
+	styles  Styles
 
 	width  int
 	height int
@@ -155,21 +155,42 @@ type AppModel struct {
 	input      textinput.Model
 }
 
-// NewAppModel constructs the root TUI model bound to the engine Manager.
+// NewAppModel constructs the root TUI model bound to an in-process engine Manager.
 func NewAppModel(mgr *engine.Manager) *AppModel {
+	return NewAppModelWithBackend(NewLocalBackend(mgr))
+}
+
+// NewAppModelWithBackend constructs the root TUI model bound to any tui.Backend
+// (standalone LocalBackend or remote daemon.Client over Unix socket).
+func NewAppModelWithBackend(backend Backend) *AppModel {
 	ti := textinput.New()
 	ti.Prompt = "❯ "
-	ti.Placeholder = "Type command or #help (F9 Setup | F5 AI | F6 Split | F8 Map | Ctrl+X AI Kill | Ctrl+C Quit)"
+	if backend.IsRemote() {
+		ti.Placeholder = "Type command or #help (F9 Setup | F5 AI | F8 Map | Ctrl+Q Detach)"
+	} else {
+		ti.Placeholder = "Type command or #help (F9 Setup | F5 AI | F6 Split | F8 Map | Ctrl+X AI Kill | Ctrl+C Quit)"
+	}
 	ti.Focus()
 
-	initTheme, _ := ResolveTheme(mgr.Config.Global.Theme)
+	cfg := backend.Config()
+	initThemeName := "mocha"
+	gfxPref := ""
+	if cfg != nil {
+		initThemeName = cfg.Global.Theme
+		gfxPref = cfg.Global.GraphicsProtocol
+	}
+	initTheme, _ := ResolveTheme(initThemeName)
+	active := backend.ActiveSession()
+	if active == "" {
+		active = "null"
+	}
 	m := &AppModel{
-		mgr:              mgr,
+		backend:          backend,
 		theme:            initTheme,
 		styles:           StylesForTheme(initTheme),
 		width:            120,
 		height:           40,
-		activeSession:    "null",
+		activeSession:    active,
 		showLeftSidebar:  true,
 		showRightSidebar: true,
 		leftWidth:        28,
@@ -179,14 +200,14 @@ func NewAppModel(mgr *engine.Manager) *AppModel {
 		commsHeightPref:  7,
 		tileZoom:         24,
 		defaultMapStyle:  atlas.MapStyleAuto,
-		gfxProtocol:      graphics.DetectProtocol(mgr.Config.Global.GraphicsProtocol),
+		gfxProtocol:      graphics.DetectProtocol(gfxPref),
 		views:            make(map[string]*sessionView),
 		input:            ti,
 	}
 
 	m.loadLayout()
 
-	for _, name := range mgr.SessionNames() {
+	for _, name := range backend.SessionNames() {
 		m.ensureView(name)
 	}
 	m.relayout()
@@ -194,7 +215,7 @@ func NewAppModel(mgr *engine.Manager) *AppModel {
 }
 
 func (m *AppModel) loadLayout() {
-	raw := m.mgr.LoadLayout()
+	raw := m.backend.LoadLayout()
 	if raw == "" {
 		return
 	}
@@ -244,7 +265,7 @@ func (m *AppModel) saveLayout() {
 		MapStyle:    m.defaultMapStyle,
 	})
 	if err == nil {
-		m.mgr.SaveLayout(string(b))
+		m.backend.SaveLayout(string(b))
 	}
 }
 
@@ -252,9 +273,9 @@ func (m *AppModel) ensureView(name string) *sessionView {
 	if sv, ok := m.views[name]; ok {
 		return sv
 	}
-	maxLines := m.mgr.Config.Global.ScrollbackLines
-	if maxLines <= 0 {
-		maxLines = 10000
+	maxLines := 10000
+	if cfg := m.backend.Config(); cfg != nil && cfg.Global.ScrollbackLines > 0 {
+		maxLines = cfg.Global.ScrollbackLines
 	}
 	sv := &sessionView{
 		scroll:      NewScrollView(maxLines),
@@ -262,23 +283,21 @@ func (m *AppModel) ensureView(name string) *sessionView {
 		mapStyle:    m.defaultMapStyle,
 		histIdx:     -1,
 	}
-	if ses, ok := m.mgr.Session(name); ok {
-		sv.connected = ses.IsConnected()
-		sv.vitals = ses.Vitals()
-		sv.queue = ses.Queue.Snapshot()
-		if st := ses.MapStyle(); st != "" && st != atlas.MapStyleAuto {
-			sv.mapStyle = st
+	if snap, ok := m.backend.SessionSnapshot(name); ok {
+		sv.connected = snap.Connected
+		sv.vitals = snap.Vitals
+		sv.queue = snap.Queue
+		if snap.MapStyle != "" && snap.MapStyle != atlas.MapStyleAuto {
+			sv.mapStyle = snap.MapStyle
 		}
-		for _, l := range ses.ScrollbackSnapshot() {
+		for _, l := range snap.Scrollback {
 			sv.scroll.Append(l.Raw)
 		}
-		for _, c := range ses.CommsSnapshot() {
+		for _, c := range snap.Comms {
 			sv.comms = append(sv.comms, c.Raw)
 			sv.commsScroll.Append(fixDarkBlackANSI(c.Raw))
 		}
-	}
-	if m.mgr.AI != nil {
-		sv.aiEntries = m.mgr.AI.DrawerEntries(name)
+		sv.aiEntries = snap.AIEntries
 	}
 	m.views[name] = sv
 	return sv
@@ -293,7 +312,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		m.mgr.Resize(uint16(max(20, msg.Width)), uint16(max(10, msg.Height)))
+		m.backend.Resize(uint16(max(20, msg.Width)), uint16(max(10, msg.Height)))
 		m.relayout()
 		return m, nil
 
@@ -307,15 +326,19 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		if m.settingsModal != nil {
 			closed, connectName, cmd := m.settingsModal.Update(msg)
-			m.applyTheme(m.mgr.Config.Global.Theme, false)
+			if cfg := m.backend.Config(); cfg != nil {
+				m.applyTheme(cfg.Global.Theme, false)
+			}
 			if closed {
 				m.settingsModal = nil
-				m.gfxProtocol = graphics.DetectProtocol(m.mgr.Config.Global.GraphicsProtocol)
+				if cfg := m.backend.Config(); cfg != nil {
+					m.gfxProtocol = graphics.DetectProtocol(cfg.Global.GraphicsProtocol)
+				}
 				m.relayout()
 			}
 			if connectName != "" {
 				return m, func() tea.Msg {
-					_, _ = m.mgr.Connect(connectName, "", 0, false)
+					_ = m.backend.Connect(connectName, "", 0, false)
 					return nil
 				}
 			}
@@ -332,7 +355,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if connectName != "" {
 				return m, func() tea.Msg {
-					_, _ = m.mgr.Connect(connectName, "", 0, false)
+					_ = m.backend.Connect(connectName, "", 0, false)
 					return nil
 				}
 			}
@@ -398,7 +421,7 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 				m.syncPasswordMode()
 				m.relayout()
 				return m, func() tea.Msg {
-					m.mgr.SetActive(target)
+					m.backend.SetActive(target)
 					return nil
 				}
 			}
@@ -485,15 +508,11 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 }
 
 func (m *AppModel) handleMapRoomClick(mapW, mapH, relCol, relRow int, autoGo, fromBigMap bool) (tea.Model, tea.Cmd) {
-	ses, ok := m.mgr.Session(m.activeSession)
-	if !ok || ses.World() == nil {
-		return m, nil
-	}
 	sv := m.ensureView(m.activeSession)
 	if sv.vitals.RoomVnum == "" {
 		return m, nil
 	}
-	room, found := ses.World().RoomAtCell(sv.vitals.RoomVnum, mapW, mapH, relCol, relRow, sv.mapStyle, m.tileZoom, sv.vitals.Wilderness)
+	room, found := m.backend.RoomAtCell(m.activeSession, sv.vitals.RoomVnum, mapW, mapH, relCol, relRow, sv.mapStyle, m.tileZoom, sv.vitals.Wilderness)
 	if !found || room.Vnum == "" {
 		if fromBigMap {
 			m.bigMapSelectVnum = ""
@@ -505,7 +524,7 @@ func (m *AppModel) handleMapRoomClick(mapW, mapH, relCol, relRow int, autoGo, fr
 		m.bigMapSelectVnum = room.Vnum
 		if room.Vnum == sv.vitals.RoomVnum {
 			m.bigMapStatus = fmt.Sprintf("Current room: [%s] %s (%s)", room.Vnum, room.Name, room.AreaName)
-		} else if p, ok := ses.World().FindPath(sv.vitals.RoomVnum, room.Vnum, atlas.PathOptions{CharLevel: sv.vitals.Level}); ok {
+		} else if p, ok := m.backend.FindPath(m.activeSession, sv.vitals.RoomVnum, room.Vnum, sv.vitals.Level); ok {
 			m.bigMapStatus = fmt.Sprintf("Selected [%s] %s — %d steps: %s  (Enter or Right-Click to walk)",
 				room.Vnum, room.Name, len(p.Steps), p.Simplified())
 		} else {
@@ -521,9 +540,7 @@ func (m *AppModel) handleMapRoomClick(mapW, mapH, relCol, relRow int, autoGo, fr
 	}
 	target := m.activeSession
 	return m, func() tea.Msg {
-		if s, ok := m.mgr.Session(target); ok {
-			s.HandleInput(cmdStr)
-		}
+		m.backend.HandleInput(target, cmdStr)
 		return nil
 	}
 }
@@ -685,7 +702,7 @@ func (m *AppModel) handleEngineEvent(ev engine.UIEvent) (tea.Model, tea.Cmd) {
 		}
 
 	case engine.UIEventOpenSetup:
-		m.settingsModal = NewSettingsModal(m.mgr, m.styles)
+		m.settingsModal = NewSettingsModalWithBackend(m.backend, m.styles)
 		return m, nil
 
 	case engine.UIEventThemeChange:
@@ -694,22 +711,16 @@ func (m *AppModel) handleEngineEvent(ev engine.UIEvent) (tea.Model, tea.Cmd) {
 			targetSes = m.activeSession
 		}
 		if strings.TrimSpace(ev.ThemeName) == "" {
-			if ses, ok := m.mgr.Session(targetSes); ok {
-				ses.OutputClient(FormatThemeList(m.theme.Name))
-			}
+			m.backend.OutputClient(targetSes, FormatThemeList(m.theme.Name))
 			return m, nil
 		}
 		t, matched := ResolveTheme(ev.ThemeName)
 		if !matched {
-			if ses, ok := m.mgr.Session(targetSes); ok {
-				ses.OutputClient(fmt.Sprintf("# Unknown theme %q.\n%s", ev.ThemeName, FormatThemeList(m.theme.Name)))
-			}
+			m.backend.OutputClient(targetSes, fmt.Sprintf("# Unknown theme %q.\n%s", ev.ThemeName, FormatThemeList(m.theme.Name)))
 			return m, nil
 		}
 		m.applyTheme(t.Name, true)
-		if ses, ok := m.mgr.Session(targetSes); ok {
-			ses.OutputClient(fmt.Sprintf("# Theme switched to %s (%s) and saved to config.toml.", t.Name, t.Label))
-		}
+		m.backend.OutputClient(targetSes, fmt.Sprintf("# Theme switched to %s (%s) and saved to config.toml.", t.Name, t.Label))
 		return m, nil
 
 	case engine.UIEventPasswordMode:
@@ -738,9 +749,7 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.showBigMap = false
 				m.saveLayout()
 				return m, func() tea.Msg {
-					if s, ok := m.mgr.Session(target); ok {
-						s.HandleInput("#goto " + dest)
-					}
+					m.backend.HandleInput(target, "#goto "+dest)
 					return nil
 				}
 			}
@@ -784,10 +793,8 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "tab":
 		if len(m.tabMatches) == 0 {
-			if ses, ok := m.mgr.Session(m.activeSession); ok {
-				m.tabMatches = ses.CompleteInput(m.input.Value())
-				m.tabIdx = 0
-			}
+			m.tabMatches = m.backend.CompleteInput(m.activeSession, m.input.Value())
+			m.tabIdx = 0
 		}
 		if len(m.tabMatches) > 0 {
 			m.input.SetValue(m.tabMatches[m.tabIdx])
@@ -813,23 +820,23 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// Global instant AI panic kill-switch!
 	case "ctrl+x":
 		return m, func() tea.Msg {
-			m.mgr.KillAI()
+			m.backend.KillAI()
 			return nil
 		}
 
 	case "alt+y":
-		if len(m.pendingAI) > 0 && m.mgr.AI != nil {
+		if len(m.pendingAI) > 0 {
 			return m, func() tea.Msg {
-				_, _ = m.mgr.AI.Guardrails.Approve("")
+				_ = m.backend.ApproveAI("")
 				return nil
 			}
 		}
 		return m, nil
 
 	case "alt+n":
-		if len(m.pendingAI) > 0 && m.mgr.AI != nil {
+		if len(m.pendingAI) > 0 {
 			return m, func() tea.Msg {
-				m.mgr.AI.Guardrails.Deny("")
+				m.backend.DenyAI("")
 				return nil
 			}
 		}
@@ -882,7 +889,7 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "f9":
-		m.settingsModal = NewSettingsModal(m.mgr, m.styles)
+		m.settingsModal = NewSettingsModalWithBackend(m.backend, m.styles)
 		return m, nil
 
 	case "alt+s":
@@ -892,7 +899,7 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.syncPasswordMode()
 			m.relayout()
 			return m, func() tea.Msg {
-				m.mgr.SetActive(target)
+				m.backend.SetActive(target)
 				return nil
 			}
 		}
@@ -907,14 +914,14 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9",
 		"ctrl+1", "ctrl+2", "ctrl+3", "ctrl+4", "ctrl+5", "ctrl+6", "ctrl+7", "ctrl+8", "ctrl+9":
 		idx := int(key[len(key)-1] - '1')
-		names := m.mgr.SessionNames()
+		names := m.backend.SessionNames()
 		if idx >= 0 && idx < len(names) {
 			target := names[idx]
 			m.activeSession = target
 			m.syncPasswordMode()
 			m.relayout()
 			return m, func() tea.Msg {
-				m.mgr.SetActive(target)
+				m.backend.SetActive(target)
 				return nil
 			}
 		}
@@ -972,9 +979,7 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			toRun = "#ai " + strings.TrimSpace(val)
 		}
 		return m, func() tea.Msg {
-			if ses, ok := m.mgr.Session(target); ok {
-				ses.HandleInput(toRun)
-			}
+			m.backend.HandleInput(target, toRun)
 			return nil
 		}
 	}
@@ -1011,7 +1016,7 @@ func (m *AppModel) navigateHistory(delta int) {
 }
 
 func (m *AppModel) switchTabDelta(delta int) tea.Cmd {
-	names := m.mgr.SessionNames()
+	names := m.backend.SessionNames()
 	if len(names) <= 1 {
 		return nil
 	}
@@ -1028,13 +1033,13 @@ func (m *AppModel) switchTabDelta(delta int) tea.Cmd {
 	m.syncPasswordMode()
 	m.relayout()
 	return func() tea.Msg {
-		m.mgr.SetActive(target)
+		m.backend.SetActive(target)
 		return nil
 	}
 }
 
 func (m *AppModel) pickSecondarySession() {
-	for _, n := range m.mgr.SessionNames() {
+	for _, n := range m.backend.SessionNames() {
 		if n != m.activeSession {
 			m.secondarySession = n
 			return
@@ -1044,7 +1049,7 @@ func (m *AppModel) pickSecondarySession() {
 }
 
 func (m *AppModel) cycleSecondarySession() {
-	names := m.mgr.SessionNames()
+	names := m.backend.SessionNames()
 	if len(names) <= 1 {
 		return
 	}
@@ -1171,18 +1176,22 @@ func (m *AppModel) applyTheme(name string, persist bool) {
 	if m.settingsModal != nil {
 		m.settingsModal.styles = m.styles
 	}
-	if persist && m.mgr != nil && m.mgr.Config != nil {
-		m.mgr.Config.Global.Theme = t.Name
-		_ = m.mgr.Config.Save()
+	if persist && m.backend != nil {
+		if cfg := m.backend.Config(); cfg != nil {
+			cfg.Global.Theme = t.Name
+			_ = cfg.Save()
+		}
 	}
 }
 
 func (m *AppModel) View() tea.View {
 	t0 := time.Now()
-	if m.mgr != nil && m.mgr.Perf != nil {
-		defer func() {
-			m.mgr.Perf.TUI().RecordViewRender(time.Since(t0))
-		}()
+	if m.backend != nil {
+		if pt := m.backend.PerfTUI(); pt != nil {
+			defer func() {
+				pt.RecordViewRender(time.Since(t0))
+			}()
+		}
 	}
 	if m.width <= 0 || m.height <= 0 {
 		v := tea.NewView("Initializing Abacura...")
@@ -1305,14 +1314,15 @@ func (m *AppModel) renderBigMapModal() tea.View {
 
 	body := m.styles.Muted.Render("(No mapped room vnum yet — move rooms or run `abacura import`)")
 	var modalImages []tea.Image
-	if ses, ok := m.mgr.Session(m.activeSession); ok && ses.World() != nil && sv.vitals.RoomVnum != "" {
+	if sv.vitals.RoomVnum != "" {
+		worldVer, _ := m.backend.WorldVersion(m.activeSession)
 		if sv.mapStyle == atlas.MapStyleTiles {
-			key := fmt.Sprintf("bigmap-%s-%s-%d-%dx%d-%d", m.activeSession, sv.vitals.RoomVnum, ses.World().Version(), mapW, mapH, m.tileZoom)
+			key := fmt.Sprintf("bigmap-%s-%s-%d-%dx%d-%d", m.activeSession, sv.vitals.RoomVnum, worldVer, mapW, mapH, m.tileZoom)
 			if m.bigMapKey != key || m.bigMapImg == nil {
 				mt0 := time.Now()
-				m.bigMapImg = ses.World().RenderTileImage(sv.vitals.RoomVnum, mapW, mapH, m.tileZoom)
-				if m.mgr != nil && m.mgr.Perf != nil {
-					m.mgr.Perf.TUI().RecordMapTileRender(time.Since(mt0))
+				m.bigMapImg = m.backend.RenderMapTile(m.activeSession, sv.vitals.RoomVnum, mapW, mapH, m.tileZoom)
+				if pt := m.backend.PerfTUI(); pt != nil {
+					pt.RecordMapTileRender(time.Since(mt0))
 				}
 				m.bigMapKey = key
 			}
@@ -1330,12 +1340,12 @@ func (m *AppModel) renderBigMapModal() tea.View {
 				}}
 			}
 		} else {
-			tkey := fmt.Sprintf("bigmaptxt-%s-%s-%d-%dx%d-%s-%v", m.activeSession, sv.vitals.RoomVnum, ses.World().Version(), mapW, mapH, sv.mapStyle, sv.vitals.Wilderness)
+			tkey := fmt.Sprintf("bigmaptxt-%s-%s-%d-%dx%d-%s-%v", m.activeSession, sv.vitals.RoomVnum, worldVer, mapW, mapH, sv.mapStyle, sv.vitals.Wilderness)
 			if m.bigMapTextKey != tkey {
 				mt0 := time.Now()
-				m.bigMapText = ses.World().RenderMap(sv.vitals.RoomVnum, mapW, mapH, sv.mapStyle, sv.vitals.Wilderness)
-				if m.mgr != nil && m.mgr.Perf != nil {
-					m.mgr.Perf.TUI().RecordMapTextRender(time.Since(mt0))
+				m.bigMapText = m.backend.RenderMapText(m.activeSession, sv.vitals.RoomVnum, mapW, mapH, sv.mapStyle, sv.vitals.Wilderness)
+				if pt := m.backend.PerfTUI(); pt != nil {
+					pt.RecordMapTextRender(time.Since(mt0))
 				}
 				m.bigMapTextKey = tkey
 			}
@@ -1368,13 +1378,12 @@ func (m *AppModel) renderBigMapModal() tea.View {
 }
 
 func (m *AppModel) renderTabBar() string {
-	names := m.mgr.SessionNames()
+	names := m.backend.SessionNames()
 	var tabs []string
 	m.tabBoxes = m.tabBoxes[:0]
 	curX := 0
 	for i, name := range names {
 		sv := m.ensureView(name)
-		ses, _ := m.mgr.Session(name)
 		dot := m.styles.Disconnected.Render("○")
 		if sv.connected {
 			dot = m.styles.Connected.Render("●")
@@ -1383,8 +1392,8 @@ func (m *AppModel) renderTabBar() string {
 		if sv.vitals.InCombat {
 			label += " " + m.styles.CombatBadge.Render("⚔")
 		}
-		if ses != nil && name != m.activeSession {
-			if unread := ses.UnreadCount(); unread > 0 {
+		if name != m.activeSession {
+			if unread := m.backend.SessionUnread(name); unread > 0 {
 				label += " " + m.styles.TabBadge.Render(fmt.Sprintf("+%d", unread))
 			}
 		}
@@ -1477,12 +1486,8 @@ func (m *AppModel) renderLeftSidebar(width, height int) string {
 	innerW := max(10, width-4)
 	box := m.sidebarStyle("left").Width(width).Height(height).MaxHeight(height)
 
-	if ses, ok := m.mgr.Session(m.activeSession); ok {
-		if pr, ok := ses.Adapter.(mud.PanelRenderer); ok {
-			if custom := pr.RenderLeftPanel(innerW); custom != "" {
-				return box.Render(custom)
-			}
-		}
+	if custom := m.backend.RenderLeftPanel(m.activeSession, innerW); custom != "" {
+		return box.Render(custom)
 	}
 
 	sv := m.ensureView(m.activeSession)
@@ -1532,19 +1537,18 @@ func (m *AppModel) renderRightSidebar(width, height int) string {
 	box := m.sidebarStyle("right").Width(width).Height(height).MaxHeight(height)
 	var b strings.Builder
 
-	ses, hasSes := m.mgr.Session(m.activeSession)
-	if hasSes && ses.World() != nil {
+	worldVer, roomCount := m.backend.WorldVersion(m.activeSession)
+	if roomCount > 0 || sv.vitals.RoomVnum != "" {
 		mapH := m.effectiveMapHeight(height)
-		worldVer := ses.World().Version()
 		var mapBody string
 		if sv.vitals.RoomVnum != "" {
 			if sv.cachedMapVnum != sv.vitals.RoomVnum || sv.cachedMapStyle != sv.mapStyle ||
 				sv.cachedMapW != innerW || sv.cachedMapH != mapH || sv.cachedMapVersion != worldVer || sv.cachedMapZoom != m.tileZoom {
 				if sv.mapStyle == atlas.MapStyleTiles {
 					mt0 := time.Now()
-					sv.cachedMapImg = ses.World().RenderTileImage(sv.vitals.RoomVnum, innerW, mapH, m.tileZoom)
-					if m.mgr != nil && m.mgr.Perf != nil {
-						m.mgr.Perf.TUI().RecordMapTileRender(time.Since(mt0))
+					sv.cachedMapImg = m.backend.RenderMapTile(m.activeSession, sv.vitals.RoomVnum, innerW, mapH, m.tileZoom)
+					if pt := m.backend.PerfTUI(); pt != nil {
+						pt.RecordMapTileRender(time.Since(mt0))
 					}
 					sv.cachedMapKey = fmt.Sprintf("map-%s-%d-%dx%d-%d", sv.vitals.RoomVnum, worldVer, innerW, mapH, m.tileZoom)
 					sv.cachedMapStr = ""
@@ -1552,9 +1556,9 @@ func (m *AppModel) renderRightSidebar(width, height int) string {
 					sv.cachedMapImg = nil
 					sv.cachedMapKey = ""
 					mt0 := time.Now()
-					sv.cachedMapStr = ses.World().RenderMap(sv.vitals.RoomVnum, innerW, mapH, sv.mapStyle, sv.vitals.Wilderness)
-					if m.mgr != nil && m.mgr.Perf != nil {
-						m.mgr.Perf.TUI().RecordMapTextRender(time.Since(mt0))
+					sv.cachedMapStr = m.backend.RenderMapText(m.activeSession, sv.vitals.RoomVnum, innerW, mapH, sv.mapStyle, sv.vitals.Wilderness)
+					if pt := m.backend.PerfTUI(); pt != nil {
+						pt.RecordMapTextRender(time.Since(mt0))
 					}
 				}
 				sv.cachedMapVnum = sv.vitals.RoomVnum
@@ -1576,7 +1580,7 @@ func (m *AppModel) renderRightSidebar(width, height int) string {
 		} else {
 			sv.cachedMapImg = nil
 			b.WriteString(m.styles.SidebarTitle.Render("Map (F8)") + "\n")
-			mapBody = m.styles.Muted.Render(fmt.Sprintf("(%d rooms loaded)", ses.World().RoomCount()))
+			mapBody = m.styles.Muted.Render(fmt.Sprintf("(%d rooms loaded)", roomCount))
 		}
 		// Pad/clamp map box to exact mapH rows so the vertical drag handle stays aligned!
 		b.WriteString(lipgloss.NewStyle().Width(innerW).Height(mapH).MaxHeight(mapH).Render(mapBody) + "\n")
@@ -1588,12 +1592,8 @@ func (m *AppModel) renderRightSidebar(width, height int) string {
 		}
 	}
 
-	if hasSes {
-		if pr, ok := ses.Adapter.(mud.PanelRenderer); ok {
-			if custom := pr.RenderRightPanel(innerW); custom != "" {
-				b.WriteString(custom + "\n")
-			}
-		}
+	if custom := m.backend.RenderRightPanel(m.activeSession, innerW); custom != "" {
+		b.WriteString(custom + "\n")
 	}
 
 	b.WriteString(m.styles.SidebarTitle.Render("Task Queue") + "\n")
@@ -1617,10 +1617,7 @@ func (m *AppModel) renderAIDrawer(width, height int) string {
 	innerW := max(12, width-4)
 	box := m.sidebarStyle("ai").Width(width).Height(height).MaxHeight(height)
 
-	mode := "read-only"
-	if m.mgr.AI != nil {
-		mode = string(m.mgr.AI.Guardrails.Mode(m.activeSession))
-	}
+	mode := m.backend.SessionAutonomy(m.activeSession)
 
 	var b strings.Builder
 	title := "AI Copilot"
@@ -1660,17 +1657,20 @@ func (m *AppModel) renderStatusBar() string {
 		conn = "CONNECTED"
 	}
 	aiMode := "ro"
-	if m.mgr.AI != nil {
-		switch m.mgr.AI.Guardrails.Mode(m.activeSession) {
-		case "confirm":
-			aiMode = "confirm"
-		case "autonomous":
-			aiMode = "AUTO"
-		}
+	switch m.backend.SessionAutonomy(m.activeSession) {
+	case "confirm":
+		aiMode = "confirm"
+	case "autonomous":
+		aiMode = "AUTO"
 	}
-	left := fmt.Sprintf("Session: %s [%s] | AI:%s | Lines: %d | Scroll: %d%%",
-		m.activeSession, conn, aiMode, sv.scroll.LineCount(), sv.scroll.ScrollPercent())
+	modeTag := ""
 	right := "Alt+1..9:Tab  ##:Lua  #ai  #help"
+	if m.backend.IsRemote() {
+		modeTag = " [DAEMON]"
+		right = "Ctrl+Q:Detach  Alt+1..9:Tab  #help"
+	}
+	left := fmt.Sprintf("Session: %s [%s]%s | AI:%s | Lines: %d | Scroll: %d%%",
+		m.activeSession, conn, modeTag, aiMode, sv.scroll.LineCount(), sv.scroll.ScrollPercent())
 	innerW := max(1, m.width-2)
 	var line string
 	if lipgloss.Width(left)+lipgloss.Width(right)+1 <= innerW {
