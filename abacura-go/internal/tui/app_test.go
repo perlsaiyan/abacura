@@ -413,13 +413,24 @@ func TestCommsPanelUnreadBadgeAndToggle(t *testing.T) {
 	m := NewAppModel(mgr)
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
 
-	// Receive comms while F4 panel is closed -> unreadComms increments and badge appears in tab bar.
+	// Self-sent / silent comms appear in the log but do NOT bump unreadComms badge.
+	m.Update(EngineMsg{Event: engine.UIEvent{
+		Kind:        engine.UIEventComms,
+		Session:     "null",
+		Raw:         "[21:34] You yell 'Come out and fight!'",
+		CommsSilent: true,
+	}})
+	sv := m.ensureView("null")
+	if sv.unreadComms != 0 {
+		t.Fatalf("expected silent/self comms not to bump unreadComms, got %d", sv.unreadComms)
+	}
+
+	// Receive incoming comms while F4 panel is closed -> unreadComms increments and badge appears in tab bar.
 	m.Update(EngineMsg{Event: engine.UIEvent{
 		Kind:    engine.UIEventComms,
 		Session: "null",
 		Raw:     "[21:35] <Gossip: Puff> 'hello world'",
 	}})
-	sv := m.ensureView("null")
 	if sv.unreadComms != 1 {
 		t.Fatalf("expected unreadComms=1, got %d", sv.unreadComms)
 	}

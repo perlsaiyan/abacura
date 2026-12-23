@@ -1718,13 +1718,16 @@ func (a *Adapter) OnLine(raw, stripped string) {
 		a.wmap.OnLine(w, a.state.RoomVnum, stripped)
 	}
 	area := a.state.AreaName
+	charName := strings.TrimSpace(a.state.Name)
 	api := a.api
 	a.watcher.OnLine(raw, stripped, area)
 	a.mu.Unlock()
 
 	if api != nil && a.comms != nil {
-		if cRaw, cStripped, _, ok := a.comms.Route(raw, stripped, time.Now()); ok {
-			api.AppendComms(cRaw, cStripped)
+		if cRaw, cStripped, msg, ok := a.comms.Route(raw, stripped, time.Now()); ok {
+			isSelf := msg.Speaker == "you" || (charName != "" && strings.EqualFold(msg.Speaker, charName))
+			silent := isSelf || msg.Channel == "market_info"
+			api.AppendComms(cRaw, cStripped, silent)
 		}
 	}
 }

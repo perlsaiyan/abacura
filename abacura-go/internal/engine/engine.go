@@ -56,6 +56,7 @@ type UIEvent struct {
 	Stripped      string
 	IsPrompt      bool
 	IsClient      bool
+	CommsSilent   bool
 	PasswordOn    bool
 	Connected     bool
 	Vitals        mud.GenericVitals
@@ -341,7 +342,7 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 			if strings.EqualFold(msg.Package, "Comm.Channel.Text") {
 				if cm, ok := msg.Value.(map[string]any); ok {
 					if txt, ok := cm["text"].(string); ok {
-						s.AppendComms(txt, telnet.StripANSI(txt))
+						s.AppendComms(txt, telnet.StripANSI(txt), false)
 					}
 				}
 			}
@@ -946,7 +947,9 @@ func (s *Session) appendScrollback(line OutputLine) {
 }
 
 // AppendComms records a communication line for the collapsible Comms bar.
-func (s *Session) AppendComms(raw, stripped string) {
+// When silent is true (e.g. self-sent chat/yells or ticker spam), the line is recorded
+// in the Comms log without incrementing the unread badge counter.
+func (s *Session) AppendComms(raw, stripped string, silent bool) {
 	s.scrollMu.Lock()
 	s.commsLines = append(s.commsLines, OutputLine{
 		Timestamp: time.Now(),
@@ -959,10 +962,11 @@ func (s *Session) AppendComms(raw, stripped string) {
 	s.scrollMu.Unlock()
 
 	s.Manager.emitUI(UIEvent{
-		Kind:     UIEventComms,
-		Session:  s.Name,
-		Raw:      raw,
-		Stripped: stripped,
+		Kind:        UIEventComms,
+		Session:     s.Name,
+		Raw:         raw,
+		Stripped:    stripped,
+		CommsSilent: silent,
 	})
 }
 

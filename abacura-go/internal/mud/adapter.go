@@ -49,7 +49,7 @@ type SessionAPI interface {
 	FlushQueue(queueName string) int
 	RegisterCommand(cmd *automation.Command)
 	AddTrigger(t *automation.Trigger) (string, error)
-	AppendComms(raw, stripped string)
+	AppendComms(raw, stripped string, silent bool)
 	SetMapStyle(style atlas.MapStyle)
 	SetTileZoom(px int)
 }

@@ -618,7 +618,7 @@ func (m *AppModel) handleEngineEvent(ev engine.UIEvent) (tea.Model, tea.Cmd) {
 			sv.comms = sv.comms[len(sv.comms)-1000:]
 		}
 		sv.commsScroll.Append(fixDarkBlackANSI(ev.Raw))
-		if !m.showComms || ev.Session != m.activeSession {
+		if !ev.CommsSilent && (!m.showComms || ev.Session != m.activeSession) {
 			sv.unreadComms++
 		}
 		if m.isVisibleSession(ev.Session) {

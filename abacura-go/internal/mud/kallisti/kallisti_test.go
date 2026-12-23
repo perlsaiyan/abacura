@@ -34,7 +34,7 @@ func (t *testSessionAPI) AddTrigger(tr *automation.Trigger) (string, error) {
 	}
 	return "", nil
 }
-func (t *testSessionAPI) AppendComms(string, string)                             {}
+func (t *testSessionAPI) AppendComms(string, string, bool)                       {}
 func (t *testSessionAPI) SetMapStyle(atlas.MapStyle)                             {}
 func (t *testSessionAPI) SetTileZoom(int)                                        {}
 
