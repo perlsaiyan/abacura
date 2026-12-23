@@ -91,14 +91,17 @@ func (s *Server) Start() error {
 // URL returns the active HTTP endpoint URL (e.g., "http://127.0.0.1:7331/mcp").
 func (s *Server) URL() string { return s.actualURL }
 
-// Close gracefully shuts down the MCP HTTP server.
+// Close gracefully shuts down the MCP HTTP server without stalling Ctrl-Q on keep-alive clients.
 func (s *Server) Close() error {
 	if s.httpSrv == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	return s.httpSrv.Shutdown(ctx)
+	if err := s.httpSrv.Shutdown(ctx); err != nil {
+		return s.httpSrv.Close()
+	}
+	return nil
 }
 
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {

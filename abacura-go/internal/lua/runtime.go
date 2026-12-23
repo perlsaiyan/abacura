@@ -16,6 +16,7 @@ import (
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/perf"
 )
 
 // Host provides the session capabilities exposed to the sandboxed Lua VM.
@@ -60,6 +61,7 @@ type Runtime struct {
 	mu            sync.Mutex
 	L             *glua.LState
 	host          Host
+	metrics       *perf.SessionMetrics
 	callTimeout   time.Duration
 	currentSource string
 	loadedFiles   map[string]time.Time
@@ -399,9 +401,43 @@ func (rt *Runtime) Eval(code string) (string, error) {
 	return result, err
 }
 
+// SetMetrics attaches a per-session perf collector for lock wait and callback timing.
+func (rt *Runtime) SetMetrics(m *perf.SessionMetrics) {
+	rt.mu.Lock()
+	rt.metrics = m
+	rt.mu.Unlock()
+}
+
+func (rt *Runtime) lockTimed() *perf.SessionMetrics {
+	t0 := time.Now()
+	rt.mu.Lock()
+	m := rt.metrics
+	if m != nil {
+		m.RecordLuaLockWait(time.Since(t0))
+	}
+	return m
+}
+
+func formatLuaLabel(src, name string) string {
+	base := src
+	if base != "" {
+		base = filepath.Base(base)
+	}
+	if name != "" && base != "" {
+		return base + ":" + name
+	}
+	if name != "" {
+		return name
+	}
+	if base != "" {
+		return base
+	}
+	return "(inline)"
+}
+
 // CallFunc invokes a Lua function safely under the VM lock and timeout.
 func (rt *Runtime) CallFunc(fn *glua.LFunction, args ...glua.LValue) error {
-	rt.mu.Lock()
+	rt.lockTimed()
 	defer rt.mu.Unlock()
 	if rt.L == nil {
 		return nil
@@ -413,6 +449,61 @@ func (rt *Runtime) CallFunc(fn *glua.LFunction, args ...glua.LValue) error {
 			Protect: true,
 		}, args...)
 	})
+}
+
+func (rt *Runtime) callTrigger(label string, fn *glua.LFunction, ctx *automation.LineContext, matches []string) error {
+	m := rt.lockTimed()
+	start := time.Now()
+	if rt.L == nil {
+		rt.mu.Unlock()
+		return nil
+	}
+	mtbl := rt.L.NewTable()
+	for i, match := range matches {
+		mtbl.RawSetInt(i, glua.LString(match))
+	}
+	ctbl := rt.L.NewTable()
+	ctbl.RawSetString("raw", glua.LString(ctx.Raw))
+	ctbl.RawSetString("stripped", glua.LString(ctx.Stripped))
+	ctbl.RawSetString("gag", rt.L.NewFunction(func(L *glua.LState) int {
+		ctx.Gag = true
+		return 0
+	}))
+	err := rt.runWithTimeout(func() error {
+		return rt.L.CallByParam(glua.P{
+			Fn:      fn,
+			NRet:    0,
+			Protect: true,
+		}, mtbl, ctbl)
+	})
+	dur := time.Since(start)
+	rt.mu.Unlock()
+	if m != nil {
+		m.RecordLuaTrigger(label, dur)
+	}
+	return err
+}
+
+func (rt *Runtime) callTicker(label string, fn *glua.LFunction) error {
+	m := rt.lockTimed()
+	start := time.Now()
+	if rt.L == nil {
+		rt.mu.Unlock()
+		return nil
+	}
+	err := rt.runWithTimeout(func() error {
+		return rt.L.CallByParam(glua.P{
+			Fn:      fn,
+			NRet:    0,
+			Protect: true,
+		})
+	})
+	dur := time.Since(start)
+	rt.mu.Unlock()
+	if m != nil {
+		m.RecordLuaTicker(label, dur)
+	}
+	return err
 }
 
 // ValidateSyntax checks whether Lua source compiles cleanly without executing it (used by AI authoring).
@@ -501,6 +592,7 @@ func (rt *Runtime) registerAPI() {
 		}
 
 		src := rt.currentSource
+		label := formatLuaLabel(src, name)
 		id, err := rt.host.AddTrigger(&automation.Trigger{
 			Name:     name,
 			Source:   src,
@@ -508,19 +600,7 @@ func (rt *Runtime) registerAPI() {
 			Priority: priority,
 			Color:    color,
 			Callback: func(ctx *automation.LineContext, matches []string) {
-				// Build Lua match table (1-indexed capture groups, plus [0] = full match).
-				mtbl := rt.L.NewTable()
-				for i, m := range matches {
-					mtbl.RawSetInt(i, glua.LString(m))
-				}
-				ctbl := rt.L.NewTable()
-				ctbl.RawSetString("raw", glua.LString(ctx.Raw))
-				ctbl.RawSetString("stripped", glua.LString(ctx.Stripped))
-				ctbl.RawSetString("gag", rt.L.NewFunction(func(L *glua.LState) int {
-					ctx.Gag = true
-					return 0
-				}))
-				if err := rt.CallFunc(fn, mtbl, ctbl); err != nil {
+				if err := rt.callTrigger(label, fn, ctx, matches); err != nil {
 					rt.host.OutputClient(fmt.Sprintf("[lua trigger error] %v", err))
 				}
 			},
@@ -538,8 +618,10 @@ func (rt *Runtime) registerAPI() {
 		eventType := L.CheckString(1)
 		fn := L.CheckFunction(2)
 		src := rt.currentSource
+		evLabel := formatLuaLabel(src, eventType)
 		rt.host.SubscribeEvent(eventType, src, func(payload any) {
-			rt.mu.Lock()
+			m := rt.lockTimed()
+			start := time.Now()
 			if rt.L == nil {
 				rt.mu.Unlock()
 				return
@@ -552,7 +634,11 @@ func (rt *Runtime) registerAPI() {
 					Protect: true,
 				}, lval)
 			})
+			dur := time.Since(start)
 			rt.mu.Unlock()
+			if m != nil {
+				m.RecordLuaEvent(evLabel, dur)
+			}
 			if err != nil {
 				rt.host.OutputClient(fmt.Sprintf("[lua event %s error] %v", eventType, err))
 			}
@@ -604,13 +690,14 @@ func (rt *Runtime) registerAPI() {
 		secs := float64(L.CheckNumber(1))
 		fn := L.CheckFunction(2)
 		name := L.OptString(3, "")
+		label := formatLuaLabel(rt.currentSource, name)
 		id := rt.host.AddTicker(&automation.Ticker{
 			Name:     name,
 			Source:   rt.currentSource,
 			Interval: time.Duration(secs * float64(time.Second)),
 			Repeats:  -1,
 			Callback: func() {
-				if err := rt.CallFunc(fn); err != nil {
+				if err := rt.callTicker(label, fn); err != nil {
 					rt.host.OutputClient(fmt.Sprintf("[lua ticker error] %v", err))
 				}
 			},
@@ -624,13 +711,14 @@ func (rt *Runtime) registerAPI() {
 		secs := float64(L.CheckNumber(1))
 		fn := L.CheckFunction(2)
 		name := L.OptString(3, "")
+		label := formatLuaLabel(rt.currentSource, name)
 		id := rt.host.AddTicker(&automation.Ticker{
 			Name:     name,
 			Source:   rt.currentSource,
 			Interval: time.Duration(secs * float64(time.Second)),
 			Repeats:  1,
 			Callback: func() {
-				if err := rt.CallFunc(fn); err != nil {
+				if err := rt.callTicker(label, fn); err != nil {
 					rt.host.OutputClient(fmt.Sprintf("[lua timer error] %v", err))
 				}
 			},

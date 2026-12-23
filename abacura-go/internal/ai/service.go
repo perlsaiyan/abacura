@@ -15,6 +15,7 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/lua"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/perf"
 )
 
 // EngineBridge decouples internal/ai from internal/engine to avoid circular imports.
@@ -28,6 +29,8 @@ type EngineBridge interface {
 	SessionMSDP(name string) map[string]any
 	SessionRecentLines(name string, limit int) []string
 	SessionCommsLines(name string, limit int) []string
+	PerfSnapshot(session string) perf.PerfSnapshot
+	ResetPerf(session string)
 	SearchLogs(ctx context.Context, session, query string, limit int) ([]string, error)
 	WorldForSession(name string) *atlas.World
 	ExecuteCommand(session, cmd string) error
@@ -208,6 +211,17 @@ func (s *Service) StandardTools() []ToolDef {
 			Description: "List all active MUD sessions and their vitals summary.",
 			Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
 		},
+		{
+			Name:        "get_perf",
+			Description: "Get client vs MUD latency, task queue wait times, Lua trigger/ticker timings, and TUI/map render metrics.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session": map[string]any{"type": "string", "description": "Session name"},
+					"reset":   map[string]any{"type": "boolean", "description": "Reset metrics after snapshotting"},
+				},
+			},
+		},
 	}
 }
 
@@ -272,6 +286,14 @@ func (s *Service) ExecuteTool(ctx context.Context, defaultSession, actor, name s
 			})
 		}
 		b, _ := json.Marshal(rows)
+		return string(b)
+
+	case "get_perf":
+		snap := s.Bridge.PerfSnapshot(ses)
+		if rst, ok := args["reset"].(bool); ok && rst {
+			s.Bridge.ResetPerf(ses)
+		}
+		b, _ := json.Marshal(snap)
 		return string(b)
 
 	case "get_session_state":

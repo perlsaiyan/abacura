@@ -11,6 +11,7 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/perf"
 )
 
 type stubBridge struct{}
@@ -24,6 +25,8 @@ func (stubBridge) SessionItems(name, loc string) []map[string]any               
 func (stubBridge) SessionMSDP(name string) map[string]any                            { return nil }
 func (stubBridge) SessionRecentLines(name string, limit int) []string                { return []string{"Market Square"} }
 func (stubBridge) SessionCommsLines(name string, limit int) []string                 { return nil }
+func (stubBridge) PerfSnapshot(session string) perf.PerfSnapshot                     { return perf.PerfSnapshot{} }
+func (stubBridge) ResetPerf(session string)                                          {}
 func (stubBridge) SearchLogs(ctx context.Context, s, q string, l int) ([]string, error) { return nil, nil }
 func (stubBridge) WorldForSession(name string) *atlas.World                          { return atlas.NewWorld("kallisti", nil) }
 func (stubBridge) ExecuteCommand(session, cmd string) error                          { return nil }

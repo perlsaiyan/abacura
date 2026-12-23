@@ -1178,6 +1178,12 @@ func (m *AppModel) applyTheme(name string, persist bool) {
 }
 
 func (m *AppModel) View() tea.View {
+	t0 := time.Now()
+	if m.mgr != nil && m.mgr.Perf != nil {
+		defer func() {
+			m.mgr.Perf.TUI().RecordViewRender(time.Since(t0))
+		}()
+	}
 	if m.width <= 0 || m.height <= 0 {
 		v := tea.NewView("Initializing Abacura...")
 		v.AltScreen = true
@@ -1303,7 +1309,11 @@ func (m *AppModel) renderBigMapModal() tea.View {
 		if sv.mapStyle == atlas.MapStyleTiles {
 			key := fmt.Sprintf("bigmap-%s-%s-%d-%dx%d-%d", m.activeSession, sv.vitals.RoomVnum, ses.World().Version(), mapW, mapH, m.tileZoom)
 			if m.bigMapKey != key || m.bigMapImg == nil {
+				mt0 := time.Now()
 				m.bigMapImg = ses.World().RenderTileImage(sv.vitals.RoomVnum, mapW, mapH, m.tileZoom)
+				if m.mgr != nil && m.mgr.Perf != nil {
+					m.mgr.Perf.TUI().RecordMapTileRender(time.Since(mt0))
+				}
 				m.bigMapKey = key
 			}
 			if m.bigMapImg != nil {
@@ -1322,7 +1332,11 @@ func (m *AppModel) renderBigMapModal() tea.View {
 		} else {
 			tkey := fmt.Sprintf("bigmaptxt-%s-%s-%d-%dx%d-%s-%v", m.activeSession, sv.vitals.RoomVnum, ses.World().Version(), mapW, mapH, sv.mapStyle, sv.vitals.Wilderness)
 			if m.bigMapTextKey != tkey {
+				mt0 := time.Now()
 				m.bigMapText = ses.World().RenderMap(sv.vitals.RoomVnum, mapW, mapH, sv.mapStyle, sv.vitals.Wilderness)
+				if m.mgr != nil && m.mgr.Perf != nil {
+					m.mgr.Perf.TUI().RecordMapTextRender(time.Since(mt0))
+				}
 				m.bigMapTextKey = tkey
 			}
 			if m.bigMapText != "" {
@@ -1527,13 +1541,21 @@ func (m *AppModel) renderRightSidebar(width, height int) string {
 			if sv.cachedMapVnum != sv.vitals.RoomVnum || sv.cachedMapStyle != sv.mapStyle ||
 				sv.cachedMapW != innerW || sv.cachedMapH != mapH || sv.cachedMapVersion != worldVer || sv.cachedMapZoom != m.tileZoom {
 				if sv.mapStyle == atlas.MapStyleTiles {
+					mt0 := time.Now()
 					sv.cachedMapImg = ses.World().RenderTileImage(sv.vitals.RoomVnum, innerW, mapH, m.tileZoom)
+					if m.mgr != nil && m.mgr.Perf != nil {
+						m.mgr.Perf.TUI().RecordMapTileRender(time.Since(mt0))
+					}
 					sv.cachedMapKey = fmt.Sprintf("map-%s-%d-%dx%d-%d", sv.vitals.RoomVnum, worldVer, innerW, mapH, m.tileZoom)
 					sv.cachedMapStr = ""
 				} else {
 					sv.cachedMapImg = nil
 					sv.cachedMapKey = ""
+					mt0 := time.Now()
 					sv.cachedMapStr = ses.World().RenderMap(sv.vitals.RoomVnum, innerW, mapH, sv.mapStyle, sv.vitals.Wilderness)
+					if m.mgr != nil && m.mgr.Perf != nil {
+						m.mgr.Perf.TUI().RecordMapTextRender(time.Since(mt0))
+					}
 				}
 				sv.cachedMapVnum = sv.vitals.RoomVnum
 				sv.cachedMapStyle = sv.mapStyle

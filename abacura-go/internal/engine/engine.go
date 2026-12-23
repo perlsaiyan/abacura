@@ -20,6 +20,7 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
 	_ "github.com/perlsaiyan/abacura/abacura-go/internal/mud/generic"
 	_ "github.com/perlsaiyan/abacura/abacura-go/internal/mud/kallisti"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/perf"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/protocol"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/sound"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/storage"
@@ -99,6 +100,7 @@ type Session struct {
 	GMCP     *protocol.GMCPHandler
 	MSDP     *protocol.MSDPHandler
 	Lua      *lua.Runtime
+	Perf     *perf.SessionMetrics
 
 	mu           sync.RWMutex
 	connected    bool
@@ -131,6 +133,7 @@ type Manager struct {
 	Store  *storage.Store
 	AI     *ai.Service
 	Sound  *sound.Player
+	Perf   *perf.Collector
 
 	mu          sync.RWMutex
 	sessions    map[string]*Session
@@ -151,6 +154,7 @@ func NewManager(cfg *config.Config, store *storage.Store, uiSink func(UIEvent)) 
 		Config:     cfg,
 		Store:      store,
 		Sound:      sound.NewPlayer(cfg.Global.SoundDir, cfg.Global.SoundPlayer),
+		Perf:       perf.NewCollector(),
 		sessions:   make(map[string]*Session),
 		worlds:     make(map[string]*atlas.World),
 		uiSink:     uiSink,
@@ -307,20 +311,10 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 	)
 	s.Queue.SetQueueCheck("nco", func() bool { return !s.Vitals().InCombat })
 	s.Queue.SetQueueCheck("combat", func() bool { return s.Vitals().InCombat })
+	s.Perf = m.Perf.Session(name)
+	s.Queue.SetMetricsHooks(s.Perf.RecordQueueDispatch, s.Perf.RecordQueueFlush, s.Perf.RecordQueueExpire)
 	s.Queue.SetServerQueueFunc(func() int {
-		if v, ok := s.MSDP.Value("QUEUE"); ok {
-			n, _ := strconv.Atoi(fmt.Sprint(v))
-			return n
-		}
-		if st, ok := s.GMCP.Value("Char.Status"); ok {
-			if m, ok := st.(map[string]any); ok {
-				if qv, exists := m["queue"]; exists {
-					n, _ := strconv.Atoi(fmt.Sprint(qv))
-					return n
-				}
-			}
-		}
-		return 0
+		return s.serverQueueDepth()
 	})
 
 	s.GMCP = protocol.NewGMCPHandler("Abacura", "2.0.0", sc.GMCPPackages,
@@ -332,6 +326,9 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 				s.Adapter.OnGMCP(msg.Package, msg.Raw, msg.Value)
 			}
 			if msg.Package == "Char.Combat" || msg.Package == "Char.Status" {
+				if msg.Package == "Char.Status" && s.Perf != nil {
+					s.Perf.RecordMudQueue(s.serverQueueDepth())
+				}
 				s.Queue.Notify()
 			}
 			if msg.Package == "Char.Name" || msg.Package == "Char.Base" || msg.Package == "Char.Vitals" {
@@ -379,6 +376,9 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 			s.Adapter.OnMSDP(msg.Variable, msg.Value)
 		}
 		if strings.EqualFold(msg.Variable, "QUEUE") || strings.EqualFold(msg.Variable, "OPPONENT_NAME") || strings.EqualFold(msg.Variable, "OPPONENT_NUMBER") {
+			if strings.EqualFold(msg.Variable, "QUEUE") && s.Perf != nil {
+				s.Perf.RecordMudQueue(s.serverQueueDepth())
+			}
 			s.Queue.Notify()
 		}
 		if strings.EqualFold(msg.Variable, "CHARACTER_NAME") {
@@ -416,6 +416,7 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 	}
 
 	s.Lua = lua.NewRuntime(s)
+	s.Lua.SetMetrics(s.Perf)
 	if ext, ok := s.Adapter.(mud.LuaExtender); ok {
 		s.Lua.Extend(ext.RegisterLua)
 	}
@@ -774,7 +775,30 @@ func (s *Session) handleTelnetEvent(ev telnet.Event) {
 	}
 }
 
+func (s *Session) serverQueueDepth() int {
+	if s.MSDP != nil {
+		if v, ok := s.MSDP.Value("QUEUE"); ok {
+			n, _ := strconv.Atoi(fmt.Sprint(v))
+			return n
+		}
+	}
+	if s.GMCP != nil {
+		if st, ok := s.GMCP.Value("Char.Status"); ok {
+			if m, ok := st.(map[string]any); ok {
+				if qv, exists := m["queue"]; exists {
+					n, _ := strconv.Atoi(fmt.Sprint(qv))
+					return n
+				}
+			}
+		}
+	}
+	return 0
+}
+
 func (s *Session) processIncomingLine(raw, stripped string, isPrompt bool) {
+	if s.Perf != nil {
+		s.Perf.RecordIncoming(isPrompt, time.Now())
+	}
 	// Handle MSP !!SOUND(...) cleanly without blocking the socket loop.
 	if filename, isMSP := sound.ParseMSP(stripped); isMSP {
 		if s.Manager.Sound != nil {
@@ -1239,6 +1263,9 @@ func (s *Session) SendRawCommand(cmd string) {
 	if err := c.SendLine(cmd); err != nil {
 		s.OutputClient(fmt.Sprintf("# Send failed: %v", err))
 		return
+	}
+	if s.Perf != nil {
+		s.Perf.RecordCommandSent(s.serverQueueDepth(), time.Now())
 	}
 	if !pw && cmd != "" {
 		// Echo user command in subtle italic gray.
@@ -1792,6 +1819,21 @@ func (s *Session) registerBuiltinCommands() {
 			}
 			s.OutputClient(fmt.Sprintf("# Saved session %q (%s:%d mud=%s account=%q char=%q) to %s",
 				s.Name, sc.Host, sc.Port, sc.MUD, sc.AccountName, sc.CharacterName, s.Manager.Config.FilePath))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "perf",
+		Description: "Show client vs MUD latency, queue wait, Lua & TUI render timings: #perf [lua|queues|tui|mud|reset]",
+		Handler: func(args string) error {
+			sub := strings.ToLower(strings.TrimSpace(args))
+			if sub == "reset" || sub == "clear" {
+				s.Manager.Perf.Reset(s.Name)
+				s.OutputClient(fmt.Sprintf("# [perf] Metrics reset for session %q.", s.Name))
+				return nil
+			}
+			s.OutputClient(s.Manager.Perf.FormatReport(s.Name, sub))
 			return nil
 		},
 	})

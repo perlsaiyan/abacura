@@ -11,6 +11,7 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/perf"
 )
 
 type managerAIBridge struct {
@@ -89,6 +90,19 @@ func (b *managerAIBridge) SessionCommsLines(name string, limit int) []string {
 		out[i] = l.Stripped
 	}
 	return out
+}
+
+func (b *managerAIBridge) PerfSnapshot(session string) perf.PerfSnapshot {
+	if b.mgr.Perf == nil {
+		return perf.PerfSnapshot{}
+	}
+	return b.mgr.Perf.Snapshot(session)
+}
+
+func (b *managerAIBridge) ResetPerf(session string) {
+	if b.mgr.Perf != nil {
+		b.mgr.Perf.Reset(session)
+	}
 }
 
 func (b *managerAIBridge) SearchLogs(ctx context.Context, session, query string, limit int) ([]string, error) {

@@ -79,6 +79,9 @@ type TaskQueue struct {
 	serverQueueFn   func() int
 	inserter        func(cmd string, tag string)
 	onChange        func(TaskSnapshot)
+	onDispatch      func(queueName string, wait time.Duration)
+	onFlush         func(queueName string, dropped int)
+	onExpire        func(dropped int)
 	wakeup          chan struct{}
 }
 
@@ -239,9 +242,13 @@ func (tq *TaskQueue) Flush(queueName string) int {
 		tq.removeSetLocked(drop)
 	}
 	snap := tq.snapshotLocked(time.Now())
+	onFlush := tq.onFlush
 	tq.mu.Unlock()
 
 	if removed > 0 {
+		if onFlush != nil {
+			onFlush(queueName, removed)
+		}
 		tq.emitChange(snap)
 	}
 	return removed
@@ -261,9 +268,13 @@ func (tq *TaskQueue) FlushByTag(tag string) int {
 		tq.removeSetLocked(drop)
 	}
 	snap := tq.snapshotLocked(time.Now())
+	onFlush := tq.onFlush
 	tq.mu.Unlock()
 
 	if removed > 0 {
+		if onFlush != nil {
+			onFlush("tag:"+tag, removed)
+		}
 		tq.emitChange(snap)
 	}
 	return removed
@@ -287,12 +298,25 @@ func (tq *TaskQueue) RemoveByCmd(cmd string) int {
 		tq.removeSetLocked(drop)
 	}
 	snap := tq.snapshotLocked(time.Now())
+	onFlush := tq.onFlush
 	tq.mu.Unlock()
 
 	if removed > 0 {
+		if onFlush != nil {
+			onFlush("cmd", removed)
+		}
 		tq.emitChange(snap)
 	}
 	return removed
+}
+
+// SetMetricsHooks attaches optional instrumentation callbacks for task dispatch, flush, and expiry.
+func (tq *TaskQueue) SetMetricsHooks(onDispatch func(queueName string, wait time.Duration), onFlush func(queueName string, dropped int), onExpire func(dropped int)) {
+	tq.mu.Lock()
+	tq.onDispatch = onDispatch
+	tq.onFlush = onFlush
+	tq.onExpire = onExpire
+	tq.mu.Unlock()
 }
 
 // SetServerQueueFunc registers a callback returning the server-side command queue depth
@@ -327,11 +351,14 @@ func (tq *TaskQueue) Snapshot() TaskSnapshot {
 // until the next timed event (0 if nothing is waiting on a clock).
 func (tq *TaskQueue) Step(now time.Time) time.Duration {
 	type readyCmd struct {
-		cmd string
-		tag string
+		cmd   string
+		tag   string
+		queue string
+		wait  time.Duration
 	}
 	var toRun []readyCmd
 	var changed bool
+	var expiredCount int
 
 	tq.mu.Lock()
 
@@ -343,6 +370,7 @@ func (tq *TaskQueue) Step(now time.Time) time.Duration {
 		}
 	}
 	if len(expired) > 0 {
+		expiredCount = len(expired)
 		tq.removeSetLocked(expired)
 		changed = true
 	}
@@ -357,7 +385,15 @@ func (tq *TaskQueue) Step(now time.Time) time.Duration {
 		tq.tasks = append(tq.tasks[:idx], tq.tasks[idx+1:]...)
 		t.Inserted = true
 		changed = true
-		toRun = append(toRun, readyCmd{cmd: t.Cmd, tag: t.Tag})
+		readyAt := t.QueuedAt
+		if t.Delay > 0 {
+			readyAt = readyAt.Add(t.Delay)
+		}
+		wait := now.Sub(readyAt)
+		if wait < 0 {
+			wait = 0
+		}
+		toRun = append(toRun, readyCmd{cmd: t.Cmd, tag: t.Tag, queue: t.Queue, wait: wait})
 		if t.Duration > 0 {
 			tq.nextCommandTime = now.Add(t.Duration)
 		}
@@ -369,11 +405,23 @@ func (tq *TaskQueue) Step(now time.Time) time.Duration {
 		snap = tq.snapshotLocked(now)
 	}
 	inserter := tq.inserter
+	onDispatch := tq.onDispatch
+	onExpire := tq.onExpire
 	tq.mu.Unlock()
 
+	if expiredCount > 0 && onExpire != nil {
+		onExpire(expiredCount)
+	}
 	if inserter != nil {
 		for _, item := range toRun {
+			if onDispatch != nil {
+				onDispatch(item.queue, item.wait)
+			}
 			inserter(item.cmd, item.tag)
+		}
+	} else if onDispatch != nil {
+		for _, item := range toRun {
+			onDispatch(item.queue, item.wait)
 		}
 	}
 	if changed {
