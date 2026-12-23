@@ -16,6 +16,7 @@ type SpecialExit struct {
 type PathOptions struct {
 	CharLevel      int
 	AvoidVnums     map[string]struct{}
+	AvoidTerrains  map[string]struct{}
 	AllowedVnums   map[string]struct{}
 	SpecialExits   []SpecialExit
 	MaxNodes       int
@@ -190,6 +191,11 @@ func (w *World) FindNearest(startVnum string, goalVnums map[string]struct{}, max
 				if ts, ok := w.terrains[curRoom.Terrain]; ok && ts.Impassable {
 					continue
 				}
+				if len(opts.AvoidTerrains) > 0 {
+					if _, blocked := opts.AvoidTerrains[curRoom.Terrain]; blocked {
+						continue
+					}
+				}
 			}
 		}
 
@@ -214,6 +220,19 @@ func (w *World) FindNearest(startVnum string, goalVnums map[string]struct{}, max
 			toRoom := w.rooms[ex.ToVnum]
 			if toRoom == nil && !allowVirtual {
 				return
+			}
+			if toRoom != nil {
+				if !opts.AllowDeathtrap && toRoom.Deathtrap {
+					return
+				}
+				if ts, ok := w.terrains[toRoom.Terrain]; ok && ts.Impassable {
+					return
+				}
+				if len(opts.AvoidTerrains) > 0 {
+					if _, blocked := opts.AvoidTerrains[toRoom.Terrain]; blocked {
+						return
+					}
+				}
 			}
 
 			stepCost := ex.Weight

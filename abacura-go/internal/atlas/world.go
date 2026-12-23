@@ -123,6 +123,7 @@ type World struct {
 	heuristic    HeuristicFunc
 
 	saveCh chan *Room
+	stubCh chan []Room
 	stopCh chan struct{}
 	wg     sync.WaitGroup
 	closed bool
@@ -140,6 +141,7 @@ func NewWorld(mudName string, db *sql.DB) *World {
 		locations: make(map[string]Location),
 		terrains:  DefaultTerrains(),
 		saveCh:    make(chan *Room, 1024),
+		stubCh:    make(chan []Room, 64),
 		stopCh:    make(chan struct{}),
 	}
 	if db != nil {
@@ -365,13 +367,15 @@ func (w *World) UpsertRoom(r Room) {
 
 // UpsertTerrainStubs bulk-inserts unseen rooms (e.g., from a 25x29 Wilderness ASCII radar)
 // under a single lock so the TUI map pane renders surrounding terrain immediately without
-// overwriting already-visited rooms or flooding the SQLite writer.
+// overwriting already-visited rooms, and schedules an async batched SQLite persist so
+// explored Wilderness terrain survives client restarts.
 func (w *World) UpsertTerrainStubs(stubs []Room) int {
 	if len(stubs) == 0 {
 		return 0
 	}
 	w.mu.Lock()
 	added := 0
+	var toPersist []Room
 	for _, r := range stubs {
 		if r.Vnum == "" || r.Vnum == "?" {
 			continue
@@ -380,7 +384,22 @@ func (w *World) UpsertTerrainStubs(stubs []Room) int {
 			// Only fill missing terrain on unvisited stubs; never clobber visited rooms.
 			if existing.Terrain == "" && r.Terrain != "" {
 				existing.Terrain = r.Terrain
+				if existing.AreaName == "" {
+					existing.AreaName = r.AreaName
+				}
+				if existing.Name == "" {
+					existing.Name = r.Name
+				}
 				added++
+				if w.db != nil {
+					toPersist = append(toPersist, Room{
+						MUD:      existing.MUD,
+						Vnum:     existing.Vnum,
+						AreaName: existing.AreaName,
+						Name:     existing.Name,
+						Terrain:  existing.Terrain,
+					})
+				}
 			}
 			continue
 		}
@@ -393,11 +412,28 @@ func (w *World) UpsertTerrainStubs(stubs []Room) int {
 		cp := *cloneRoom(&r)
 		w.rooms[r.Vnum] = &cp
 		added++
+		if w.db != nil {
+			toPersist = append(toPersist, Room{
+				MUD:      cp.MUD,
+				Vnum:     cp.Vnum,
+				AreaName: cp.AreaName,
+				Name:     cp.Name,
+				Terrain:  cp.Terrain,
+			})
+		}
 	}
 	if added > 0 {
 		w.version++
 	}
+	closed := w.closed
 	w.mu.Unlock()
+
+	if len(toPersist) > 0 && w.db != nil && !closed {
+		select {
+		case w.stubCh <- toPersist:
+		default:
+		}
+	}
 	return added
 }
 
@@ -591,52 +627,80 @@ func (w *World) saveLoop() {
 	defer ticker.Stop()
 
 	pending := make(map[string]*Room)
+	pendingStubs := make(map[string]Room)
 
 	flush := func() {
-		if len(pending) == 0 {
+		if len(pending) == 0 && len(pendingStubs) == 0 {
 			return
 		}
 		tx, err := w.db.Begin()
 		if err != nil {
 			clear(pending)
+			clear(pendingStubs)
 			return
 		}
-		roomStmt, err := tx.Prepare(`
-			INSERT INTO rooms(mud, vnum, area_name, name, terrain, metadata_json, last_visited)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(mud, vnum) DO UPDATE SET
-				area_name=excluded.area_name, name=excluded.name,
-				terrain=excluded.terrain, metadata_json=excluded.metadata_json,
-				last_visited=excluded.last_visited
-		`)
-		if err != nil {
-			_ = tx.Rollback()
-			clear(pending)
-			return
-		}
-		delExitStmt, _ := tx.Prepare(`DELETE FROM exits WHERE mud = ? AND from_vnum = ?`)
-		insExitStmt, _ := tx.Prepare(`
-			INSERT INTO exits(mud, from_vnum, direction, to_vnum, door, commands, weight, metadata_json)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		`)
+		if len(pending) > 0 {
+			roomStmt, err := tx.Prepare(`
+				INSERT INTO rooms(mud, vnum, area_name, name, terrain, metadata_json, last_visited)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(mud, vnum) DO UPDATE SET
+					area_name=excluded.area_name, name=excluded.name,
+					terrain=excluded.terrain, metadata_json=excluded.metadata_json,
+					last_visited=excluded.last_visited
+			`)
+			if err != nil {
+				_ = tx.Rollback()
+				clear(pending)
+				clear(pendingStubs)
+				return
+			}
+			delExitStmt, _ := tx.Prepare(`DELETE FROM exits WHERE mud = ? AND from_vnum = ?`)
+			insExitStmt, _ := tx.Prepare(`
+				INSERT INTO exits(mud, from_vnum, direction, to_vnum, door, commands, weight, metadata_json)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			`)
 
-		for _, r := range pending {
-			metaJSON := encodeRoomMetadata(r)
-			_, _ = roomStmt.Exec(r.MUD, r.Vnum, r.AreaName, r.Name, r.Terrain, metaJSON, r.LastVisited.UnixNano())
-			_, _ = delExitStmt.Exec(r.MUD, r.Vnum)
-			for _, ex := range r.Exits {
-				if ex.Temporary {
-					continue
+			for _, r := range pending {
+				metaJSON := encodeRoomMetadata(r)
+				_, _ = roomStmt.Exec(r.MUD, r.Vnum, r.AreaName, r.Name, r.Terrain, metaJSON, r.LastVisited.UnixNano())
+				_, _ = delExitStmt.Exec(r.MUD, r.Vnum)
+				for _, ex := range r.Exits {
+					if ex.Temporary {
+						continue
+					}
+					_, _ = insExitStmt.Exec(r.MUD, r.Vnum, ex.Direction, ex.ToVnum, ex.Door, ex.Commands, ex.Weight, encodeExitMetadata(ex))
 				}
-				_, _ = insExitStmt.Exec(r.MUD, r.Vnum, ex.Direction, ex.ToVnum, ex.Door, ex.Commands, ex.Weight, encodeExitMetadata(ex))
+			}
+
+			_ = roomStmt.Close()
+			_ = delExitStmt.Close()
+			_ = insExitStmt.Close()
+		}
+
+		if len(pendingStubs) > 0 {
+			stubStmt, err := tx.Prepare(`
+				INSERT INTO rooms(mud, vnum, area_name, name, terrain, metadata_json, last_visited)
+				VALUES (?, ?, ?, ?, ?, '{}', 0)
+				ON CONFLICT(mud, vnum) DO UPDATE SET
+					terrain=excluded.terrain,
+					area_name=CASE WHEN rooms.area_name = '' THEN excluded.area_name ELSE rooms.area_name END,
+					name=CASE WHEN rooms.name = '' THEN excluded.name ELSE rooms.name END
+				WHERE rooms.terrain = ''
+			`)
+			if err == nil {
+				for vnum, r := range pendingStubs {
+					if _, full := pending[vnum]; full {
+						continue
+					}
+					_, _ = stubStmt.Exec(r.MUD, r.Vnum, r.AreaName, r.Name, r.Terrain)
+				}
+				_ = stubStmt.Close()
 			}
 		}
 
-		_ = roomStmt.Close()
-		_ = delExitStmt.Close()
-		_ = insExitStmt.Close()
 		_ = tx.Commit()
 		clear(pending)
+		clear(pendingStubs)
 	}
 
 	for {
@@ -646,6 +710,13 @@ func (w *World) saveLoop() {
 			if len(pending) >= 64 {
 				flush()
 			}
+		case batch := <-w.stubCh:
+			for _, r := range batch {
+				pendingStubs[r.Vnum] = r
+			}
+			if len(pendingStubs) >= 512 {
+				flush()
+			}
 		case <-ticker.C:
 			flush()
 		case <-w.stopCh:
@@ -653,6 +724,10 @@ func (w *World) saveLoop() {
 				select {
 				case r := <-w.saveCh:
 					pending[r.Vnum] = r
+				case batch := <-w.stubCh:
+					for _, r := range batch {
+						pendingStubs[r.Vnum] = r
+					}
 				default:
 					flush()
 					return

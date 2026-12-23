@@ -7,10 +7,12 @@ import (
 )
 
 const (
-	WildernessWidth     = 351
-	WildernessHeight    = 166
-	WildernessUpperLeft = 69999
-	WildernessHoleVnum  = 87523
+	WildernessWidth              = 351
+	WildernessHeight             = 166
+	WildernessUpperLeft          = 69999
+	WildernessHoleVnum           = 87523
+	WildernessGummtonOutsideVnum = "82298" // Gummton Outpost outside gate (14E, 130N in orienteering; 14,35 in grid)
+	WildernessGummtonInsideVnum  = "69571" // Gummton Outpost inside (book cargo -> Midgaard)
 )
 
 // WildernessGrid implements Legends of Kallisti's 351x166 wilderness coordinate math
@@ -58,6 +60,11 @@ func (g WildernessGrid) OrienteeringPoint(vnum string) (ox, oy int, ok bool) {
 		return 0, 0, false
 	}
 	return x + 1, 165 - y, true
+}
+
+// VnumFromOrienteering converts Kallisti 1-indexed (east, north) orienteering coordinates back to a vnum.
+func (g WildernessGrid) VnumFromOrienteering(east, north int) string {
+	return g.VnumAt(east-1, 165-north)
 }
 
 // VnumAt returns the vnum at grid point (x, y), or "" if out of bounds or on the hole.

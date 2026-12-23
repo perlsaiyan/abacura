@@ -276,6 +276,36 @@ func (a *Adapter) RegisterLua(L *glua.LState) {
 	}))
 	L.SetGlobal("room", roomTbl)
 
+	wildTbl := L.NewTable()
+	wildTbl.RawSetString("loc", L.NewFunction(func(L *glua.LState) int {
+		vnum := a.Snapshot().RoomVnum
+		ox, oy, ok := a.wild.OrienteeringPoint(vnum)
+		if !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		tbl := L.NewTable()
+		tbl.RawSetString("east", glua.LNumber(ox))
+		tbl.RawSetString("north", glua.LNumber(oy))
+		tbl.RawSetString("vnum", glua.LString(vnum))
+		L.Push(tbl)
+		return 1
+	}))
+	wildTbl.RawSetString("vnum", L.NewFunction(func(L *glua.LState) int {
+		east := L.CheckInt(1)
+		north := L.CheckInt(2)
+		v := a.wild.VnumFromOrienteering(east, north)
+		L.Push(glua.LString(v))
+		return 1
+	}))
+	wildTbl.RawSetString("distance", L.NewFunction(func(L *glua.LState) int {
+		v1 := L.CheckString(1)
+		v2 := L.CheckString(2)
+		L.Push(glua.LNumber(a.wild.Distance(v1, v2)))
+		return 1
+	}))
+	L.SetGlobal("wilderness", wildTbl)
+
 	charTbl := L.NewTable()
 	charTbl.RawSetString("name", L.NewFunction(func(L *glua.LState) int {
 		L.Push(glua.LString(a.Snapshot().Name))
@@ -1043,6 +1073,165 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 				return fmt.Errorf("usage: #goto <vnum|location>")
 			}
 			return travelHandler(strings.TrimSpace(args) + " go")
+		},
+	})
+
+	// #wildloc — show shareable Wilderness orienteering coordinates + bearing to Gummton Outpost
+	api.RegisterCommand(&automation.Command{
+		Name:        "wildloc",
+		Description: "Show current Wilderness orienteering coordinates (E, N) & bearing to Gummton Outpost",
+		Source:      "kallisti",
+		Handler: func(_ string) error {
+			st := a.Snapshot()
+			ox, oy, ok := a.wild.OrienteeringPoint(st.RoomVnum)
+			if !ok {
+				api.OutputClient(fmt.Sprintf("# [wild] Not in The Wilderness (current room: [%s] %s).", st.RoomVnum, st.RoomName))
+				return nil
+			}
+			gOx, gOy, _ := a.wild.OrienteeringPoint(WildernessGummtonOutsideVnum)
+			dist := int(a.wild.Distance(st.RoomVnum, WildernessGummtonOutsideVnum))
+			dx, dy := gOx-ox, gOy-oy
+			var dirs []string
+			if dy > 0 {
+				dirs = append(dirs, fmt.Sprintf("%dN", dy))
+			} else if dy < 0 {
+				dirs = append(dirs, fmt.Sprintf("%dS", -dy))
+			}
+			if dx > 0 {
+				dirs = append(dirs, fmt.Sprintf("%dE", dx))
+			} else if dx < 0 {
+				dirs = append(dirs, fmt.Sprintf("%dW", -dx))
+			}
+			bearing := "here!"
+			if len(dirs) > 0 {
+				bearing = strings.Join(dirs, " ")
+			}
+			api.OutputClient(fmt.Sprintf("# [wild] Location: (%dE, %dN) | Vnum: [%s] | Terrain: %s\n  Gummton Outpost [%s] (%dE, %dN): %d tiles (%s)\n  Share with friends: `#wildgoto %d %d`",
+				ox, oy, st.RoomVnum, st.RoomTerrain, WildernessGummtonOutsideVnum, gOx, gOy, dist, bearing, ox, oy))
+			return nil
+		},
+	})
+
+	// #wildgoto — coordinate-based Wilderness A* travel & Gummton Outpost / CR helper
+	api.RegisterCommand(&automation.Command{
+		Name:        "wildgoto",
+		Description: "Route in The Wilderness: #wildgoto <E> <N> | <E>,<N> | outpost | cr | stop [--water]",
+		Source:      "kallisti",
+		Handler: func(args string) error {
+			w := api.World()
+			if w == nil {
+				return fmt.Errorf("atlas not initialized")
+			}
+			raw := strings.TrimSpace(args)
+			if raw == "" {
+				return fmt.Errorf("usage: #wildgoto <E> <N> | <E>,<N> | outpost | cr | stop [--water]")
+			}
+			fields := strings.Fields(raw)
+			first := strings.ToLower(fields[0])
+			if first == "stop" || first == "cancel" {
+				n := api.FlushQueue("move")
+				api.OutputClient(fmt.Sprintf("# [wildgoto] Stopped — flushed %d queued move(s).", n))
+				return nil
+			}
+			if first == "cr" {
+				st := a.Snapshot()
+				gOx, gOy, _ := a.wild.OrienteeringPoint(WildernessGummtonOutsideVnum)
+				var b strings.Builder
+				b.WriteString("# [wildgoto] Wilderness Corpse Recovery (CR) Guide:\n")
+				b.WriteString("  - Dying in The Wilderness respawns you in Midgaard's Narthex (just south of the CR room north of Temple [3001]).\n")
+				b.WriteString(fmt.Sprintf("  - To return to town from The Wilderness: `#wildgoto outpost` -> [%s] (%dE, %dN) -> `enter outpost` -> [%s] -> `book cargo` -> `recall`.\n",
+					WildernessGummtonOutsideVnum, gOx, gOy, WildernessGummtonInsideVnum))
+				if a.wild.IsWildernessVnum(st.RoomVnum) {
+					dist := int(a.wild.Distance(st.RoomVnum, WildernessGummtonOutsideVnum))
+					b.WriteString(fmt.Sprintf("  - You are currently %d tiles from Gummton Outpost [%s].", dist, WildernessGummtonOutsideVnum))
+				}
+				api.OutputClient(strings.TrimRight(b.String(), "\n"))
+				return nil
+			}
+
+			allowWater := false
+			var clean []string
+			for _, f := range fields {
+				if strings.EqualFold(f, "--water") {
+					allowWater = true
+				} else {
+					clean = append(clean, f)
+				}
+			}
+			if len(clean) == 0 {
+				return fmt.Errorf("usage: #wildgoto <E> <N> | <E>,<N> | outpost | cr | stop [--water]")
+			}
+
+			var targetVnum, targetLabel string
+			if strings.EqualFold(clean[0], "outpost") || strings.EqualFold(clean[0], "gummton") {
+				targetVnum = WildernessGummtonOutsideVnum
+				gOx, gOy, _ := a.wild.OrienteeringPoint(targetVnum)
+				targetLabel = fmt.Sprintf("Gummton Outpost (%dE, %dN)", gOx, gOy)
+			} else {
+				var eStr, nStr string
+				if strings.Contains(clean[0], ",") {
+					parts := strings.SplitN(clean[0], ",", 2)
+					eStr, nStr = strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+				} else if len(clean) >= 2 {
+					eStr, nStr = clean[0], clean[1]
+				} else {
+					return fmt.Errorf("usage: #wildgoto <E> <N> | <E>,<N> | outpost | cr | stop [--water]")
+				}
+				east, err1 := strconv.Atoi(strings.TrimRight(strings.ToUpper(eStr), "E"))
+				north, err2 := strconv.Atoi(strings.TrimRight(strings.ToUpper(nStr), "N"))
+				if err1 != nil || err2 != nil {
+					return fmt.Errorf("invalid coordinates %q %q (expected integers E N, e.g. `#wildgoto 14 130`)", eStr, nStr)
+				}
+				targetVnum = a.wild.VnumFromOrienteering(east, north)
+				if targetVnum == "" {
+					return fmt.Errorf("coordinates (%dE, %dN) are out of Wilderness bounds (E: 1..%d, N: 0..%d)",
+						east, north, WildernessWidth, WildernessHeight-1)
+				}
+				targetLabel = fmt.Sprintf("(%dE, %dN)", east, north)
+			}
+
+			st := a.Snapshot()
+			if !a.wild.IsWildernessVnum(st.RoomVnum) {
+				return fmt.Errorf("you must be inside The Wilderness to use #wildgoto (currently [%s] %s)", st.RoomVnum, st.RoomName)
+			}
+			if st.RoomVnum == targetVnum {
+				api.OutputClient(fmt.Sprintf("# [wildgoto] Already at %s [%s]!", targetLabel, targetVnum))
+				return nil
+			}
+
+			avoid := map[string]struct{}{
+				"Mountains": {},
+				"Peak":      {},
+				"Ocean":     {},
+			}
+			if !allowWater {
+				avoid["Water"] = struct{}{}
+			}
+			t0 := time.Now()
+			path, found := w.FindPath(st.RoomVnum, targetVnum, atlas.PathOptions{
+				CharLevel:     st.Level,
+				AvoidTerrains: avoid,
+				MaxNodes:      80000,
+			})
+			dur := time.Since(t0)
+			if !found {
+				return fmt.Errorf("no passable path from [%s] to %s [%s] (try `--water` if flying)", st.RoomVnum, targetLabel, targetVnum)
+			}
+
+			cmds := path.Commands()
+			api.FlushQueue("move")
+			for _, cmd := range cmds {
+				api.EnqueueTask(automation.Task{
+					Cmd:            cmd,
+					Queue:          "move",
+					Duration:       180 * time.Millisecond,
+					MaxServerQueue: 2,
+					Tag:            "wildgoto",
+				})
+			}
+			api.OutputClient(fmt.Sprintf("# [wildgoto] Routing to %s [%s]: %d steps (%d nodes in %s) — `#wildgoto stop` to cancel.\n  %s",
+				targetLabel, targetVnum, len(cmds), path.NodesVisited, dur.Round(time.Microsecond), path.Simplified()))
+			return nil
 		},
 	})
 

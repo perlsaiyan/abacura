@@ -7,7 +7,7 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 )
 
-var reWildRadarLine = regexp.MustCompile(`^\s*[\.\*\(\)\^~=\+#:,@%o]{10,}\s*$`)
+var reWildRadarLine = regexp.MustCompile(`^\s*[\.\*\(\)\^~=\+#:,@%ox_MP]{10,}\s*$`)
 
 // WildernessRadarParser parses Kallisti's 25x29 Wilderness ASCII overworld map
 // centered on `@` and bulk-seeds the surrounding ~700 tiles with their real terrain
@@ -151,15 +151,15 @@ func wildGlyphTerrain(ch byte) string {
 		return "Field"
 	case '*':
 		return "Forest"
-	case '(':
+	case '(', ')':
 		return "Hills"
-	case '^':
+	case '^', 'M':
 		return "Mountains"
 	case '~':
 		return "Water"
 	case '=':
 		return "Bridge"
-	case '+':
+	case '+', 'P':
 		return "Path"
 	case '#', 'o':
 		return "City"
@@ -167,6 +167,10 @@ func wildGlyphTerrain(ch byte) string {
 		return "Desert"
 	case '%':
 		return "Swamp"
+	case 'x':
+		return "Jungle"
+	case '_':
+		return "Snow"
 	default:
 		return ""
 	}
