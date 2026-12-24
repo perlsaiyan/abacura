@@ -97,6 +97,12 @@ type GMCPItemsObserver interface {
 	OnGMCPItems(location string, items []map[string]any)
 }
 
+// ConnectionObserver is an optional interface implemented by MUD adapters that want
+// notifications when the underlying network connection drops so login/menu state resets cleanly.
+type ConnectionObserver interface {
+	OnDisconnect()
+}
+
 // Factory constructs a fresh Adapter instance for a session.
 type Factory func() Adapter
 

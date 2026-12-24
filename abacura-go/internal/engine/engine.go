@@ -118,6 +118,7 @@ type Session struct {
 	connected    bool
 	connecting   bool
 	passwordMode bool
+	lastSendAt   time.Time
 	mapStyle     atlas.MapStyle
 	world        *atlas.World
 	client       *telnet.Client
@@ -684,7 +685,25 @@ func (s *Session) StartConnect() {
 				}
 			}()
 
+			// Idle-out protection: periodically send a silent keepalive when connected & idle.
+			kaStop := make(chan struct{})
+			go func() {
+				ticker := time.NewTicker(15 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-kaStop:
+						return
+					case <-connCtx.Done():
+						return
+					case now := <-ticker.C:
+						s.keepaliveCheck(now)
+					}
+				}
+			}()
+
 			err := client.Connect(connCtx)
+			close(kaStop)
 			close(events)
 			<-evDone
 
@@ -693,6 +712,7 @@ func (s *Session) StartConnect() {
 			s.client = nil
 			s.mu.Unlock()
 			s.clearPasswordMode()
+			s.notifyAdapterDisconnect()
 
 			s.Manager.emitUI(UIEvent{
 				Kind:      UIEventStateChange,
@@ -737,6 +757,7 @@ func (s *Session) Disconnect() {
 	s.connected = false
 	s.mu.Unlock()
 	s.clearPasswordMode()
+	s.notifyAdapterDisconnect()
 
 	if cancel != nil {
 		cancel()
@@ -766,6 +787,7 @@ func (s *Session) handleTelnetEvent(ev telnet.Event) {
 	case telnet.EventConnected:
 		s.mu.Lock()
 		s.connected = true
+		s.lastSendAt = time.Now()
 		s.mu.Unlock()
 		s.OutputClient(fmt.Sprintf("# Connected to %s:%d", s.Config.Host, s.Config.Port))
 		s.dispatchEvent("connected", map[string]any{"host": s.Config.Host, "port": s.Config.Port})
@@ -778,6 +800,7 @@ func (s *Session) handleTelnetEvent(ev telnet.Event) {
 
 	case telnet.EventDisconnected:
 		s.clearPasswordMode()
+		s.notifyAdapterDisconnect()
 		s.dispatchEvent("disconnected", map[string]any{"error": fmt.Sprint(ev.Err)})
 
 	case telnet.EventPasswordMode:
@@ -1350,6 +1373,55 @@ func (s *Session) SessionConfig() config.SessionConfig {
 	return s.Config
 }
 
+func (s *Session) notifyAdapterDisconnect() {
+	if co, ok := s.Adapter.(mud.ConnectionObserver); ok {
+		co.OnDisconnect()
+	}
+}
+
+// keepaliveCheck sends a silent keepalive command if the session has been idle in-game
+// longer than Config.KeepaliveSeconds. Returns true if a keepalive was sent.
+func (s *Session) keepaliveCheck(now time.Time) bool {
+	s.mu.RLock()
+	connected := s.connected
+	c := s.client
+	pw := s.passwordMode
+	lastSend := s.lastSendAt
+	intervalSec := s.Config.KeepaliveSeconds
+	cmd := s.Config.KeepaliveCommand
+	mudKind := s.Config.MUD
+	s.mu.RUnlock()
+
+	if !connected || c == nil || pw || intervalSec <= 0 {
+		return false
+	}
+	if lastSend.IsZero() {
+		s.mu.Lock()
+		if s.lastSendAt.IsZero() {
+			s.lastSendAt = now
+		}
+		s.mu.Unlock()
+		return false
+	}
+	if now.Sub(lastSend) < time.Duration(intervalSec)*time.Second {
+		return false
+	}
+	// Never send a blank Enter at Kallisti login/password prompts or account menu.
+	if strings.EqualFold(mudKind, "kallisti") {
+		v := s.Vitals()
+		if v.RoomVnum == "" || v.HPMax <= 0 {
+			return false
+		}
+	}
+	if err := c.SendLine(cmd); err != nil {
+		return false
+	}
+	s.mu.Lock()
+	s.lastSendAt = now
+	s.mu.Unlock()
+	return true
+}
+
 // SendSecret writes a sensitive string (such as an account password or bare Enter) directly to the socket
 // without echoing it to scrollback or recording it in SQLite or rotating file logs.
 func (s *Session) SendSecret(secret string) {
@@ -1360,6 +1432,9 @@ func (s *Session) SendSecret(secret string) {
 		return
 	}
 	_ = c.SendLine(secret)
+	s.mu.Lock()
+	s.lastSendAt = time.Now()
+	s.mu.Unlock()
 	s.clearPasswordMode()
 }
 
@@ -1419,6 +1494,9 @@ func (s *Session) SendRawCommand(cmd string) {
 		s.OutputClient(fmt.Sprintf("# Send failed: %v", err))
 		return
 	}
+	s.mu.Lock()
+	s.lastSendAt = time.Now()
+	s.mu.Unlock()
 	if s.Perf != nil {
 		s.Perf.RecordCommandSent(s.serverQueueDepth(), time.Now())
 	}
@@ -1729,6 +1807,63 @@ func (s *Session) registerBuiltinCommands() {
 				}
 			})
 			s.OutputClient(fmt.Sprintf("# Reloaded config and %d Lua script(s).", len(reloaded)))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "keepalive",
+		Description: "Idle-out protection: #keepalive [status|off|<seconds> [command]]",
+		Handler: func(args string) error {
+			trimmed := strings.TrimSpace(args)
+			if trimmed == "" || strings.EqualFold(trimmed, "status") {
+				s.mu.RLock()
+				sec := s.Config.KeepaliveSeconds
+				cmd := s.Config.KeepaliveCommand
+				last := s.lastSendAt
+				s.mu.RUnlock()
+				if sec <= 0 {
+					s.OutputClient("# Keepalive: OFF (set with `#keepalive <seconds> [cmd]`).")
+					return nil
+				}
+				idleStr := "n/a"
+				if !last.IsZero() {
+					idleStr = time.Since(last).Round(time.Second).String()
+				}
+				cmdDesc := "<newline>"
+				if cmd != "" {
+					cmdDesc = fmt.Sprintf("%q", cmd)
+				}
+				s.OutputClient(fmt.Sprintf("# Keepalive: ON every %ds (cmd=%s, idle=%s).", sec, cmdDesc, idleStr))
+				return nil
+			}
+			fields := strings.Fields(trimmed)
+			if strings.EqualFold(fields[0], "off") || fields[0] == "0" {
+				s.mu.Lock()
+				s.Config.KeepaliveSeconds = -1
+				s.mu.Unlock()
+				s.OutputClient("# Keepalive: OFF.")
+				return nil
+			}
+			sec, err := strconv.Atoi(fields[0])
+			if err != nil || sec < 30 {
+				return fmt.Errorf("usage: #keepalive [status|off|<seconds>=30+ [command]]")
+			}
+			cmd := ""
+			if len(fields) > 1 {
+				cmd = strings.TrimSpace(strings.TrimPrefix(trimmed, fields[0]))
+			}
+			s.mu.Lock()
+			s.Config.KeepaliveSeconds = sec
+			if len(fields) > 1 {
+				s.Config.KeepaliveCommand = cmd
+			}
+			s.mu.Unlock()
+			cmdDesc := "<newline>"
+			if s.Config.KeepaliveCommand != "" {
+				cmdDesc = fmt.Sprintf("%q", s.Config.KeepaliveCommand)
+			}
+			s.OutputClient(fmt.Sprintf("# Keepalive: ON every %ds (cmd=%s).", sec, cmdDesc))
 			return nil
 		},
 	})

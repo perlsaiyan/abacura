@@ -156,6 +156,7 @@ type Adapter struct {
 	api            mud.SessionAPI
 	atMenu         bool
 	enteredOnce    bool
+	reconnectChar  string
 	accountName    string
 	activeMenuChar string
 	pendingSwitch  string
@@ -576,6 +577,44 @@ func (a *Adapter) ConfigureWorld(w *atlas.World) {
 	})
 }
 
+// OnDisconnect resets in-game and login-menu flags when the network connection drops so
+// auto-login triggers fire cleanly upon auto-reconnect and preserve the last active character.
+func (a *Adapter) OnDisconnect() {
+	a.mu.Lock()
+	if a.state.Name != "" && a.reconnectChar == "" {
+		a.reconnectChar = a.state.Name
+	}
+	a.atMenu = false
+	a.enteredOnce = false
+	a.scanningChars = false
+	a.activeMenuChar = ""
+	a.state.RoomVnum = ""
+	a.state.RoomName = ""
+	a.state.AreaName = ""
+	a.state.HPMax = 0
+	a.state.RoomExits = make(map[string]string)
+	a.state.Affects = make(map[string]string)
+	a.state.Group = nil
+	a.state.MountName = ""
+	a.state.MountHP = 0
+	a.state.MountHPMax = 0
+	a.state.MountSP = 0
+	a.state.MountSPMax = 0
+	a.state.Opponent = ""
+	a.state.OpponentLevel = 0
+	a.state.OpponentNum = 0
+	a.state.OpponentHP = 0
+	a.state.WornItems = nil
+	a.state.Wield = ""
+	a.state.Hold = ""
+	a.state.Shield = ""
+	a.state.Quick = ""
+	a.state.MudQueue = 0
+	a.vmap.Reset()
+	a.wmap.Reset()
+	a.mu.Unlock()
+}
+
 // InitSession registers Kallisti commands and triggers on the session.
 func (a *Adapter) InitSession(api mud.SessionAPI) {
 	a.mu.Lock()
@@ -754,11 +793,12 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 	_, _ = api.AddTrigger(&automation.Trigger{
 		Name:    "kallisti_menu_welcome",
 		Source:  "kallisti",
-		Pattern: `^Welcome to the legendary lands of Kallisti`,
+		Pattern: `^(?:Welcome to the legendary lands of Kallisti|Reconnecting\.)`,
 		Callback: func(_ *automation.LineContext, _ []string) {
 			a.mu.Lock()
 			a.atMenu = false
 			a.enteredOnce = true
+			a.reconnectChar = ""
 			a.mu.Unlock()
 		},
 	})
@@ -776,6 +816,7 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 			active := a.activeMenuChar
 			hold := a.holdAtMenu
 			enteredOnce := a.enteredOnce
+			reconnChar := a.reconnectChar
 			a.mu.Unlock()
 
 			if pending != "" {
@@ -794,15 +835,22 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 			if hold {
 				return
 			}
-			// Initial login auto-enter (only before entering game for the first time)
+			// Initial login or auto-reconnect enter (before entering game on this connection).
+			// Preserves the last active character across disconnects when available.
 			if !enteredOnce {
 				sc := api.SessionConfig()
-				if sc.CharacterName != "" {
-					if active == "" || strings.EqualFold(active, sc.CharacterName) {
+				target := reconnChar
+				if target == "" {
+					target = sc.CharacterName
+				}
+				if target != "" {
+					if active == "" || strings.EqualFold(active, target) {
 						api.SendRawCommand("1")
 					} else {
-						api.SendRawCommand("3 " + sc.CharacterName)
+						api.SendRawCommand("3 " + target)
 					}
+				} else if active != "" {
+					api.SendRawCommand("1")
 				}
 			}
 		},

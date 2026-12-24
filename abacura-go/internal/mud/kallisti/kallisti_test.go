@@ -485,3 +485,43 @@ func TestRebasedHeroBarTravelProgressRichGroupAndSellEvents(t *testing.T) {
 		t.Fatalf("unexpected kallisti.sell payload: %+v", sellData)
 	}
 }
+
+func TestAutoReconnectReLogsInAndPreservesCharacter(t *testing.T) {
+	t.Setenv("TEST_RECONN_PW", "reconn-secret-pw")
+	tm := automation.NewTriggerManager()
+	api := &testSessionAPI{
+		w:        atlas.NewWorld("kallisti", nil),
+		triggers: tm,
+		cfg: config.SessionConfig{
+			AccountName:   "bhang",
+			CharacterName: "pif",
+			PasswordEnv:   "TEST_RECONN_PW",
+		},
+	}
+	a := New()
+	a.InitSession(api)
+
+	// Simulate being in-game as Krug (different from default CharacterName "pif").
+	a.OnGMCP("Char.Name", nil, map[string]any{"name": "Krug"})
+	a.OnGMCP("Char.Vitals", nil, map[string]any{"hp": 6539, "maxhp": 6539})
+	a.OnGMCP("Room.Info", nil, map[string]any{"num": "60252", "name": "An alcove"})
+	tm.Process(&automation.LineContext{Stripped: "Welcome to the legendary lands of Kallisti."})
+
+	// Disconnect resets in-game & enteredOnce state while remembering Krug.
+	a.OnDisconnect()
+
+	// Auto-reconnect arrives at fresh login prompt -> MUST send account, password, and enter as Krug!
+	tm.Process(&automation.LineContext{Stripped: "Enter your account name. If you do not have an account, just enter a new"})
+	tm.Process(&automation.LineContext{Stripped: "Please enter your account password (or just press <ENTER> to abort login):"})
+	tm.Process(&automation.LineContext{Stripped: "*** PRESS RETURN:"})
+	tm.Process(&automation.LineContext{Stripped: "     Account: Bhang"})
+	tm.Process(&automation.LineContext{Stripped: "     Active Character: Krug [ Level 99 Giant Dreadlord ]"})
+	tm.Process(&automation.LineContext{Stripped: "Select an option: "})
+
+	if len(api.sent) != 2 || api.sent[0] != "bhang" || api.sent[1] != "1" {
+		t.Fatalf("expected auto-relogin to send [bhang, 1], got %v", api.sent)
+	}
+	if len(api.secrets) != 2 || api.secrets[0] != "reconn-secret-pw" || api.secrets[1] != "" {
+		t.Fatalf("expected password + press-return secrets, got %v", api.secrets)
+	}
+}

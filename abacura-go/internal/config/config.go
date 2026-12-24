@@ -105,9 +105,11 @@ type SessionConfig struct {
 	PasswordCmd     string       `toml:"password_cmd"`
 	CommandChar     string       `toml:"command_char"`
 	UseGA           bool         `toml:"use_ga"`
-	AutoConnect     bool         `toml:"auto_connect"`
-	AutoReconnect   bool         `toml:"auto_reconnect"`
-	GMCPPackages    []string     `toml:"gmcp_packages"`
+	AutoConnect      bool         `toml:"auto_connect"`
+	AutoReconnect    bool         `toml:"auto_reconnect"`
+	KeepaliveSeconds int          `toml:"keepalive_seconds"` // idle keepalive interval in seconds (0 = default 600s, <0 = disabled)
+	KeepaliveCommand string       `toml:"keepalive_command"` // optional command ("" = silent newline)
+	GMCPPackages     []string     `toml:"gmcp_packages"`
 	Scripts         []string     `toml:"scripts"`
 	RingSize        int          `toml:"ring_size"`
 	LogDir          string       `toml:"log_dir"`
@@ -370,6 +372,9 @@ func (c *Config) normalize() {
 		if sc.RateLimitPerSec <= 0 {
 			sc.RateLimitPerSec = 5.0
 		}
+		if sc.KeepaliveSeconds == 0 {
+			sc.KeepaliveSeconds = 600
+		}
 		c.Sessions[name] = sc
 	}
 }
@@ -383,11 +388,12 @@ func (c *Config) Session(name string) (SessionConfig, bool) {
 		return sc, true
 	}
 	return SessionConfig{
-		MUD:             "generic",
-		CommandChar:     c.Global.CommandChar,
-		RingSize:        c.Global.RingSize,
-		LogDir:          filepath.Join(c.Global.LogDir, name),
-		Autonomy:        AutonomyReadOnly,
+		MUD:              "generic",
+		CommandChar:      c.Global.CommandChar,
+		RingSize:         c.Global.RingSize,
+		LogDir:           filepath.Join(c.Global.LogDir, name),
+		Autonomy:         AutonomyReadOnly,
+		KeepaliveSeconds: 600,
 		RateLimitPerSec: 5.0,
 	}, false
 }
