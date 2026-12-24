@@ -510,10 +510,14 @@ func TestAutoReconnectReLogsInAndPreservesCharacter(t *testing.T) {
 	// Disconnect resets in-game & enteredOnce state while remembering Krug.
 	a.OnDisconnect()
 
-	// Auto-reconnect arrives at fresh login prompt -> MUST send account, password, and enter as Krug!
+	// Auto-reconnect arrives at fresh login prompt -> MUST send account, password, dismiss MOTD,
+	// ignore empty menu Room.Info (num="", name=""), and enter as Krug!
 	tm.Process(&automation.LineContext{Stripped: "Enter your account name. If you do not have an account, just enter a new"})
 	tm.Process(&automation.LineContext{Stripped: "Please enter your account password (or just press <ENTER> to abort login):"})
-	tm.Process(&automation.LineContext{Stripped: "*** PRESS RETURN:"})
+	tm.Process(&automation.LineContext{Stripped: "                      Have fun, and tell a friend about us!"})
+	// Real Kallisti sends an empty Room.Info + position=Menu right before the account menu banner.
+	a.OnGMCP("Char.Status", nil, map[string]any{"position": "Menu"})
+	a.OnGMCP("Room.Info", nil, map[string]any{"num": "", "name": "", "area": ""})
 	tm.Process(&automation.LineContext{Stripped: "     Account: Bhang"})
 	tm.Process(&automation.LineContext{Stripped: "     Active Character: Krug [ Level 99 Giant Dreadlord ]"})
 	tm.Process(&automation.LineContext{Stripped: "Select an option: "})
@@ -522,6 +526,6 @@ func TestAutoReconnectReLogsInAndPreservesCharacter(t *testing.T) {
 		t.Fatalf("expected auto-relogin to send [bhang, 1], got %v", api.sent)
 	}
 	if len(api.secrets) != 2 || api.secrets[0] != "reconn-secret-pw" || api.secrets[1] != "" {
-		t.Fatalf("expected password + press-return secrets, got %v", api.secrets)
+		t.Fatalf("expected password + MOTD-return secrets, got %v", api.secrets)
 	}
 }

@@ -592,6 +592,7 @@ func (a *Adapter) OnDisconnect() {
 	a.state.RoomName = ""
 	a.state.AreaName = ""
 	a.state.HPMax = 0
+	a.state.Position = ""
 	a.state.RoomExits = make(map[string]string)
 	a.state.Affects = make(map[string]string)
 	a.state.Group = nil
@@ -888,9 +889,16 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 	_, _ = api.AddTrigger(&automation.Trigger{
 		Name:    "kallisti_autologin_press_return",
 		Source:  "kallisti",
-		Pattern: `^\*\*\* PRESS RETURN:`,
+		Pattern: `^\*\*\* PRESS RETURN:|Have fun, and tell a friend about us!`,
 		Callback: func(_ *automation.LineContext, _ []string) {
 			if inGame() {
+				return
+			}
+			a.mu.RLock()
+			menu := a.atMenu
+			entered := a.enteredOnce
+			a.mu.RUnlock()
+			if menu || entered {
 				return
 			}
 			sc := api.SessionConfig()
@@ -1735,8 +1743,6 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 	case "Room.Info":
 		if isMap {
 			a.hasGMCP = true
-			a.atMenu = false
-			a.enteredOnce = true
 			a.msdpDraft = msdpRoomDraft{}
 			rawVnum := a.state.RoomVnum
 			if s, ok := strField(m, "vnum"); ok {
@@ -1744,6 +1750,22 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			} else if s, ok := strField(m, "num"); ok {
 				rawVnum = s
 			}
+			roomName := ""
+			if s, ok := strField(m, "name"); ok {
+				roomName = s
+			}
+			// K5 emits an empty Room.Info (num="", name="") while at the account menu.
+			// Do not flip atMenu=false / enteredOnce=true on that empty menu packet,
+			// otherwise auto-relogin aborts before answering `Select an option:`.
+			if rawVnum == "" && roomName == "" {
+				a.state.RoomVnum = ""
+				a.state.RoomName = ""
+				a.state.AreaName = ""
+				a.state.RoomExits = make(map[string]string)
+				return
+			}
+			a.atMenu = false
+			a.enteredOnce = true
 			if s, ok := strField(m, "name"); ok {
 				a.state.RoomName = s
 			}
@@ -1934,6 +1956,9 @@ func (a *Adapter) OnMSDP(variable string, value any) {
 	case "QUEUE":
 		a.state.MudQueue = atoi()
 	case "ROOM_VNUM":
+		if s == "" || s == "0" {
+			return
+		}
 		a.atMenu = false
 		a.enteredOnce = true
 		if a.hasGMCP {
