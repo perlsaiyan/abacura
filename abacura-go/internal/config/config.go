@@ -107,7 +107,7 @@ type SessionConfig struct {
 	UseGA           bool         `toml:"use_ga"`
 	AutoConnect      bool         `toml:"auto_connect"`
 	AutoReconnect    bool         `toml:"auto_reconnect"`
-	KeepaliveSeconds int          `toml:"keepalive_seconds"` // idle keepalive interval in seconds (0 = default 600s, <0 = disabled)
+	KeepaliveSeconds int          `toml:"keepalive_seconds"` // idle keepalive interval in seconds (0 = default 300s, <0 = disabled)
 	KeepaliveCommand string       `toml:"keepalive_command"` // optional command ("" = silent newline)
 	GMCPPackages     []string     `toml:"gmcp_packages"`
 	Scripts         []string     `toml:"scripts"`
@@ -373,7 +373,7 @@ func (c *Config) normalize() {
 			sc.RateLimitPerSec = 5.0
 		}
 		if sc.KeepaliveSeconds == 0 {
-			sc.KeepaliveSeconds = 600
+			sc.KeepaliveSeconds = 300
 		}
 		c.Sessions[name] = sc
 	}
@@ -393,7 +393,7 @@ func (c *Config) Session(name string) (SessionConfig, bool) {
 		RingSize:         c.Global.RingSize,
 		LogDir:           filepath.Join(c.Global.LogDir, name),
 		Autonomy:         AutonomyReadOnly,
-		KeepaliveSeconds: 600,
+		KeepaliveSeconds: 300,
 		RateLimitPerSec: 5.0,
 	}, false
 }
