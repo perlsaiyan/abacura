@@ -1630,7 +1630,7 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 				a.state.XP = fixUnsigned32(n)
 			}
 			if n, ok := int64Field(m, "experience_tnl"); ok {
-				a.state.XPTNL = fixUnsigned32(n)
+				a.state.XPTNL = n
 			}
 			if n, ok := int64Field(m, "hero_points"); ok {
 				a.state.HeroPts = n
@@ -1906,7 +1906,7 @@ func (a *Adapter) OnMSDP(variable string, value any) {
 		a.state.XP = fixUnsigned32(atoi64())
 		a.odometer.Update(a.state.XP, a.state.Gold+a.state.BankGold)
 	case "EXPERIENCE_TNL":
-		a.state.XPTNL = fixUnsigned32(atoi64())
+		a.state.XPTNL = atoi64()
 	case "HERO_POINTS":
 		a.state.HeroPts = atoi64()
 	case "HERO_POINTS_TNL":

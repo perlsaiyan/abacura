@@ -529,3 +529,21 @@ func TestAutoReconnectReLogsInAndPreservesCharacter(t *testing.T) {
 		t.Fatalf("expected password + MOTD-return secrets, got %v", api.secrets)
 	}
 }
+
+func TestNegativeExperienceTNLPreserved(t *testing.T) {
+	a := New()
+	a.OnGMCP("Char.Experience", nil, map[string]any{
+		"experience":     int64(45040399),
+		"experience_tnl": int64(-40399),
+	})
+	st := a.Snapshot()
+	if st.XPTNL != -40399 {
+		t.Fatalf("GMCP negative experience_tnl wrapped: got %d, want -40399", st.XPTNL)
+	}
+
+	a2 := New()
+	a2.OnMSDP("EXPERIENCE_TNL", "-125000")
+	if got := a2.Snapshot().XPTNL; got != -125000 {
+		t.Fatalf("MSDP negative EXPERIENCE_TNL wrapped: got %d, want -125000", got)
+	}
+}
