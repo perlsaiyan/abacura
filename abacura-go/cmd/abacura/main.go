@@ -14,6 +14,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/daemon"
@@ -117,7 +118,7 @@ func main() {
 	}
 
 	model := tui.NewAppModel(mgr)
-	prog := tea.NewProgram(model)
+	prog := tea.NewProgram(model, tuiProgramOptions()...)
 
 	uiEvents := make(chan engine.UIEvent, 2048)
 	done := make(chan struct{})
@@ -137,6 +138,30 @@ func main() {
 		fmt.Fprintf(os.Stderr, "abacura: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func tuiProgramOptions() []tea.ProgramOption {
+	if os.Getenv("NO_COLOR") != "" {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ABACURA_COLOR"))) {
+	case "truecolor", "24bit":
+		return []tea.ProgramOption{tea.WithColorProfile(colorprofile.TrueColor)}
+	case "256", "ansi256":
+		return []tea.ProgramOption{tea.WithColorProfile(colorprofile.ANSI256)}
+	case "16", "ansi":
+		return []tea.ProgramOption{tea.WithColorProfile(colorprofile.ANSI)}
+	case "none", "ascii":
+		return []tea.ProgramOption{tea.WithColorProfile(colorprofile.Ascii)}
+	}
+	// Modern terminals (including tmux/screen/SSH sessions where COLORTERM wasn't forwarded)
+	// support 24-bit TrueColor; Bubble Tea v2 otherwise downsamples TERM=*-256color to ANSI256
+	// causing chunky banding on smooth RGB gradient gauges.
+	term := strings.ToLower(os.Getenv("TERM"))
+	if term != "" && term != "dumb" && term != "linux" && term != "vt100" {
+		return []tea.ProgramOption{tea.WithColorProfile(colorprofile.TrueColor)}
+	}
+	return nil
 }
 
 func startConfiguredSessions(mgr *engine.Manager, cfg *config.Config, startAll bool, startSession string) {
@@ -275,7 +300,7 @@ func runAttach(args []string) {
 	}
 
 	model := tui.NewAppModelWithBackend(client)
-	prog := tea.NewProgram(model)
+	prog := tea.NewProgram(model, tuiProgramOptions()...)
 
 	uiEvents := make(chan engine.UIEvent, 2048)
 	done := make(chan struct{})
