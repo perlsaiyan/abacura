@@ -1,6 +1,7 @@
 package kallisti
 
 import (
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -438,7 +439,7 @@ func TestRebasedHeroBarTravelProgressRichGroupAndSellEvents(t *testing.T) {
 	a.OnGMCP("Room.Info", nil, map[string]any{"num": "3001", "name": "Temple", "area": "Midgaard City"})
 
 	left := a.RenderLeftPanel(26)
-	if !strings.Contains(left, "HR") || !strings.Contains(left, "\x1b[38;2;") || !strings.Contains(left, "★") || !strings.Contains(left, "⚠") {
+	if !strings.Contains(left, "HR") || !strings.Contains(left, "\x1b[38;2;") || !strings.Contains(left, "◆") || !strings.Contains(left, "!") {
 		t.Fatalf("expected TrueColor Hero bar + rich group badges in left panel, got:\n%s", left)
 	}
 
@@ -593,5 +594,41 @@ func TestSkillAndProficiencyPointsDisplay(t *testing.T) {
 	a2.OnMSDP("PRACTICE", "14")
 	if st := a2.Snapshot(); !st.HasSkillPts || st.SkillPts != 14 {
 		t.Fatalf("expected MSDP PRACTICE -> SkillPts=14, got %d(%v)", st.SkillPts, st.HasSkillPts)
+	}
+}
+
+func TestGroupRowAlignmentAndTrack(t *testing.T) {
+	ansiRe := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	rows := []string{
+		renderGroupMemberRow(GroupMember{Name: "Bif", Health: 97, Stamina: 100, WithLeader: true}, 24),
+		renderGroupMemberRow(GroupMember{Name: "Cif", Health: 100, Stamina: 100, WithLeader: true}, 24),
+		renderGroupMemberRow(GroupMember{Name: "Pif", Health: 95, Stamina: 64, WithLeader: true, IsLeader: true}, 24),
+	}
+	wantLen := len([]rune(ansiRe.ReplaceAllString(rows[0], "")))
+	for i, r := range rows {
+		plain := ansiRe.ReplaceAllString(r, "")
+		if got := len([]rune(plain)); got != wantLen {
+			t.Fatalf("row %d rune width mismatch: got %d (%q), want %d", i, got, plain, wantLen)
+		}
+	}
+	// Partial-fill row (97%) must include dark track background on the fractional cell so the bar stays rectangular.
+	if !strings.Contains(rows[0], "\x1b[48;2;28;34;52m") {
+		t.Fatalf("expected dark track background on partial bar, got %q", rows[0])
+	}
+}
+
+func TestVirtualUnknownAreaDoesNotSpawnUnknownOdometer(t *testing.T) {
+	a := New()
+	w := atlas.NewWorld("kallisti", nil)
+	a.InitSession(&testSessionAPI{w: w, triggers: automation.NewTriggerManager()})
+	a.OnGMCP("Char.Experience", nil, map[string]any{"experience": int64(1000000)})
+	a.OnGMCP("Room.Info", nil, map[string]any{"num": "3001", "name": "Temple", "area": "Midgaard City"})
+	// Enter Catalaunia: server sends area="Unknown", num="?" on every room!
+	a.OnGMCP("Room.Info", nil, map[string]any{"num": "?", "name": "On the Catalaunian Fields", "area": "Unknown", "terrain": "Field"})
+	a.OnGMCP("Room.Info", nil, map[string]any{"num": "?", "name": "On the Catalaunian Fields", "area": "Unknown", "terrain": "Field"})
+	for _, m := range a.odometer.Recent(5) {
+		if strings.EqualFold(m.Mission, "Unknown") {
+			t.Fatalf("odometer should never record 'Unknown' for virtual rooms, got %+v", a.odometer.Recent(5))
+		}
 	}
 }

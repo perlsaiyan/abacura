@@ -1795,13 +1795,11 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			}
 			a.atMenu = false
 			a.enteredOnce = true
+			prevArea := a.state.AreaName
 			if s, ok := strField(m, "name"); ok {
 				a.state.RoomName = s
 			}
 			if s, ok := strField(m, "area"); ok {
-				if s != "" && s != a.state.AreaName {
-					a.odometer.Start(s, a.state.XP, a.state.Gold+a.state.BankGold)
-				}
 				a.state.AreaName = s
 			}
 			if s, ok := strField(m, "terrain"); ok {
@@ -1834,6 +1832,10 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 				a.vmap.OnRealRoom(rawVnum)
 				a.wmap.OnRoomChange(rawVnum)
 				a.upsertRoomFromStateLocked()
+			}
+			if a.state.AreaName != "" && !strings.EqualFold(a.state.AreaName, "Unknown") &&
+				a.state.AreaName != prevArea && a.state.AreaName != a.odometer.ActiveMission() {
+				a.odometer.Start(a.state.AreaName, a.state.XP, a.state.Gold+a.state.BankGold)
 			}
 			a.advanceTravelLocked(a.state.RoomVnum)
 		}
@@ -2076,7 +2078,7 @@ func (a *Adapter) OnLine(raw, stripped string) {
 	if vnum, varea, changed := a.vmap.OnLine(w, stripped); changed && vnum != "" {
 		a.state.RoomVnum = vnum
 		if varea != "" {
-			if varea != a.state.AreaName {
+			if !strings.EqualFold(varea, "Unknown") && varea != a.state.AreaName && varea != a.odometer.ActiveMission() {
 				a.odometer.Start(varea, a.state.XP, a.state.Gold+a.state.BankGold)
 			}
 			a.state.AreaName = varea
@@ -2705,12 +2707,12 @@ func truecolorGradientBar(pct float64, barW int, cStart, cEnd [3]int) string {
 	empty := barW - full
 	if rem > 0 && empty > 0 {
 		r, g, bl := interp(full)
-		fmt.Fprintf(&b, "\x1b[38;2;%d;%d;%dm%c", r, g, bl, fracBlocks[rem])
+		fmt.Fprintf(&b, "\x1b[48;2;28;34;52m\x1b[38;2;%d;%d;%dm%c", r, g, bl, fracBlocks[rem])
 		empty--
 	}
 	if empty > 0 {
-		b.WriteString("\x1b[38;2;45;52;78m")
-		b.WriteString(strings.Repeat("░", empty))
+		b.WriteString("\x1b[48;2;28;34;52m\x1b[38;2;45;52;78m")
+		b.WriteString(strings.Repeat(" ", empty))
 	}
 	b.WriteString("\x1b[0m")
 	return b.String()
@@ -2742,13 +2744,14 @@ func hpGradientGauge(label string, cur, maxVal, width int) string {
 }
 
 func renderGroupMemberRow(gm GroupMember, width int) string {
+	// Use strictly 1-cell-wide symbols so leader/member/combat rows align cleanly in all terminals.
 	badge := "\x1b[38;2;74;222;128m●\x1b[0m"
 	if !gm.WithLeader {
-		badge = "\x1b[1;38;2;251;113;133m⚠\x1b[0m"
+		badge = "\x1b[1;38;2;251;113;133m!\x1b[0m"
 	} else if gm.IsLeader {
-		badge = "\x1b[38;2;250;204;21m★\x1b[0m"
+		badge = "\x1b[38;2;250;204;21m◆\x1b[0m"
 	} else if strings.Contains(strings.ToLower(gm.Flags), "fight") {
-		badge = "\x1b[38;2;248;113;113m⚔\x1b[0m"
+		badge = "\x1b[38;2;248;113;113m×\x1b[0m"
 	}
 
 	hpPct := float64(gm.Health) / 100.0
@@ -2761,14 +2764,16 @@ func renderGroupMemberRow(gm GroupMember, width int) string {
 	default:
 		hpStart, hpEnd = [3]int{45, 212, 191}, [3]int{74, 222, 128}
 	}
-	miniBar := truecolorGradientBar(hpPct, 5, hpStart, hpEnd)
 
 	spColor := "\x1b[38;2;148;163;184m"
 	if gm.Stamina < 50 {
 		spColor = "\x1b[38;2;251;146;60m"
 	}
-	nameW := max(5, min(8, width-15))
-	return fmt.Sprintf("%s %-*s %s %s%2ds\x1b[0m",
+	// Layout: "<badge> <name> <bar> <sp>" => 2 + nameW + 1 + barW + 1 + 4 = nameW + barW + 8
+	nameW := max(5, min(7, width-14))
+	barW := max(5, width-nameW-8)
+	miniBar := truecolorGradientBar(hpPct, barW, hpStart, hpEnd)
+	return fmt.Sprintf("%s %-*s %s %s%3ds\x1b[0m",
 		badge, nameW, trimLen(gm.Name, nameW), miniBar, spColor, gm.Stamina)
 }
 

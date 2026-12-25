@@ -78,6 +78,20 @@ func NewOdometer() *Odometer {
 	return &Odometer{}
 }
 
+// ActiveMission returns the name of the currently active odometer segment, if any.
+func (o *Odometer) ActiveMission() string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if len(o.history) == 0 {
+		return ""
+	}
+	last := o.history[len(o.history)-1]
+	if !last.StopTime.IsZero() {
+		return ""
+	}
+	return last.Mission
+}
+
 // Start closes any active mission and begins a new one.
 func (o *Odometer) Start(mission string, xp, totalGold int64) {
 	o.mu.Lock()
