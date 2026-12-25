@@ -67,6 +67,10 @@ type State struct {
 	HeroTNL         int64
 	Gold, BankGold  int64
 	QPoints, QBank  int64
+	SkillPts        int
+	ProfPts         int
+	HasSkillPts     bool
+	HasProfPts      bool
 	Wield, Hold     string
 	Shield, Quick   string
 	MountName       string
@@ -366,6 +370,14 @@ func (a *Adapter) RegisterLua(L *glua.LState) {
 	}))
 	charTbl.RawSetString("bank_gold", L.NewFunction(func(L *glua.LState) int {
 		L.Push(glua.LNumber(a.Snapshot().BankGold))
+		return 1
+	}))
+	charTbl.RawSetString("skill_points", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LNumber(a.Snapshot().SkillPts))
+		return 1
+	}))
+	charTbl.RawSetString("prof_points", L.NewFunction(func(L *glua.LState) int {
+		L.Push(glua.LNumber(a.Snapshot().ProfPts))
 		return 1
 	}))
 	charTbl.RawSetString("mount", L.NewFunction(func(L *glua.LState) int {
@@ -1508,6 +1520,10 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 					a.state.Opponent = ""
 					a.state.OpponentLevel = 0
 					a.state.OpponentNum = 0
+					a.state.SkillPts = 0
+					a.state.ProfPts = 0
+					a.state.HasSkillPts = false
+					a.state.HasProfPts = false
 				}
 				a.state.Name = s
 			}
@@ -1621,6 +1637,19 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			}
 			if n, ok := int64Field(m, "bank_qpoints"); ok {
 				a.state.QBank = n
+			}
+			// k5 gmcp_char.cpp emits GET_PRACTICES(ch) (proficiency points) as "practice".
+			if n, ok := intField(m, "practice"); ok {
+				a.state.ProfPts = n
+				a.state.HasProfPts = true
+			}
+			if n, ok := intField(m, "proficiency"); ok {
+				a.state.ProfPts = n
+				a.state.HasProfPts = true
+			}
+			if n, ok := intField(m, "skill_points"); ok {
+				a.state.SkillPts = n
+				a.state.HasSkillPts = true
 			}
 			a.odometer.Update(a.state.XP, a.state.Gold+a.state.BankGold)
 		}
@@ -1921,6 +1950,13 @@ func (a *Adapter) OnMSDP(variable string, value any) {
 		a.state.QPoints = atoi64()
 	case "BANK_QPOINTS":
 		a.state.QBank = atoi64()
+	case "PRACTICE":
+		// k5 comm.c emits GET_SKILLPOINTS(ch) as MSDP PRACTICE.
+		a.state.SkillPts = atoi()
+		a.state.HasSkillPts = true
+	case "PROFICIENCY":
+		a.state.ProfPts = atoi()
+		a.state.HasProfPts = true
 	case "WIELD":
 		a.state.Wield = s
 	case "HOLD":
@@ -2054,6 +2090,7 @@ func (a *Adapter) OnLine(raw, stripped string) {
 	charName := strings.TrimSpace(a.state.Name)
 	api := a.api
 	a.watcher.OnLine(raw, stripped, area)
+	a.parseSkillProfPointsLocked(stripped)
 	sellEv := a.detectSellEventLocked(stripped, time.Now())
 	a.mu.Unlock()
 
@@ -2066,6 +2103,48 @@ func (a *Adapter) OnLine(raw, stripped string) {
 			isSelf := msg.Speaker == "you" || (charName != "" && strings.EqualFold(msg.Speaker, charName))
 			silent := isSelf || msg.Channel == "market_info"
 			api.AppendComms(cRaw, cStripped, silent)
+		}
+	}
+}
+
+var (
+	reScoreSkillPts = regexp.MustCompile(`(?:Skill Points|SkillPts):\s+(\d+)`)
+	reScoreProfPts  = regexp.MustCompile(`(?:Proficiency Pts|ProfPts):\s+(\d+)`)
+	rePracSummary   = regexp.MustCompile(`You have (\d+) proficiency points? and (\d+) skill points?\.`)
+	reLevelSkillPts = regexp.MustCompile(`now have (\d+) skill points?`)
+)
+
+func (a *Adapter) parseSkillProfPointsLocked(stripped string) {
+	if stripped == "" {
+		return
+	}
+	if m := rePracSummary.FindStringSubmatch(stripped); len(m) == 3 {
+		if n, err := strconv.Atoi(m[1]); err == nil {
+			a.state.ProfPts = n
+			a.state.HasProfPts = true
+		}
+		if n, err := strconv.Atoi(m[2]); err == nil {
+			a.state.SkillPts = n
+			a.state.HasSkillPts = true
+		}
+		return
+	}
+	if m := reScoreSkillPts.FindStringSubmatch(stripped); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil {
+			a.state.SkillPts = n
+			a.state.HasSkillPts = true
+		}
+	}
+	if m := reScoreProfPts.FindStringSubmatch(stripped); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil {
+			a.state.ProfPts = n
+			a.state.HasProfPts = true
+		}
+	}
+	if m := reLevelSkillPts.FindStringSubmatch(stripped); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil {
+			a.state.SkillPts = n
+			a.state.HasSkillPts = true
 		}
 	}
 }
@@ -2306,6 +2385,17 @@ func (a *Adapter) RenderLeftPanel(width int) string {
 		fmt.Fprintf(&b, "%s %s  %s %s\n",
 			keyStyle.Render("QP:"), HumanFormat(float64(st.QPoints)),
 			keyStyle.Render("QBk:"), HumanFormat(float64(st.QBank)))
+		skpStr := "-"
+		if st.HasSkillPts {
+			skpStr = strconv.Itoa(st.SkillPts)
+		}
+		prfStr := "-"
+		if st.HasProfPts {
+			prfStr = strconv.Itoa(st.ProfPts)
+		}
+		fmt.Fprintf(&b, "%s %s  %s %s\n",
+			keyStyle.Render("SkP:"), skpStr,
+			keyStyle.Render("Prf:"), prfStr)
 	} else {
 		b.WriteString(mutedStyle.Render("(awaiting GMCP/MSDP)") + "\n")
 	}

@@ -547,3 +547,51 @@ func TestNegativeExperienceTNLPreserved(t *testing.T) {
 		t.Fatalf("MSDP negative EXPERIENCE_TNL wrapped: got %d, want -125000", got)
 	}
 }
+
+func TestSkillAndProficiencyPointsDisplay(t *testing.T) {
+	a := New()
+	a.OnGMCP("Char.Name", nil, map[string]any{"name": "Pugh"})
+	a.OnGMCP("Char.Base", nil, map[string]any{"race": "Werewolf", "class": "Dreadlord", "level": 60})
+	// GMCP Char.Worth sends GET_PRACTICES (proficiency points) as "practice".
+	a.OnGMCP("Char.Worth", nil, map[string]any{
+		"gold":         int64(0),
+		"bank_gold":    int64(327271455),
+		"qpoints":      int64(0),
+		"bank_qpoints": int64(124),
+		"practice":     1,
+	})
+	st := a.Snapshot()
+	if !st.HasProfPts || st.ProfPts != 1 {
+		t.Fatalf("expected ProfPts=1 from GMCP Char.Worth.practice, got %+v", st)
+	}
+	if st.HasSkillPts {
+		t.Fatalf("expected HasSkillPts=false before score/skill_points, got %d", st.SkillPts)
+	}
+
+	// Score line populates SkillPts alongside ProfPts.
+	a.OnLine("", "Int :  13 / 16             Skill Points:      29          To Level:  -11433058")
+	a.OnLine("", "Wis :  17 / 19             Proficiency Pts:    6          Gold:              0")
+	st = a.Snapshot()
+	if !st.HasSkillPts || st.SkillPts != 29 || !st.HasProfPts || st.ProfPts != 6 {
+		t.Fatalf("expected SkillPts=29 ProfPts=6 after score, got SkillPts=%d(%v) ProfPts=%d(%v)",
+			st.SkillPts, st.HasSkillPts, st.ProfPts, st.HasProfPts)
+	}
+
+	// Left panel must render both SkP and Prf.
+	panel := a.RenderLeftPanel(28)
+	if !strings.Contains(panel, "SkP:") || !strings.Contains(panel, "29") ||
+		!strings.Contains(panel, "Prf:") || !strings.Contains(panel, "6") {
+		t.Fatalf("expected SkP: 29 and Prf: 6 in RenderLeftPanel, got:\n%s", panel)
+	}
+
+	// Future GMCP Char.Worth.skill_points & MSDP PRACTICE both work.
+	a.OnGMCP("Char.Worth", nil, map[string]any{"skill_points": 31, "practice": 7})
+	if st := a.Snapshot(); st.SkillPts != 31 || st.ProfPts != 7 {
+		t.Fatalf("expected GMCP skill_points=31 practice=7, got %d/%d", st.SkillPts, st.ProfPts)
+	}
+	a2 := New()
+	a2.OnMSDP("PRACTICE", "14")
+	if st := a2.Snapshot(); !st.HasSkillPts || st.SkillPts != 14 {
+		t.Fatalf("expected MSDP PRACTICE -> SkillPts=14, got %d(%v)", st.SkillPts, st.HasSkillPts)
+	}
+}
