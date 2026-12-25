@@ -2488,13 +2488,21 @@ func (a *Adapter) RenderRightPanel(width int) string {
 	if st.Quick != "" {
 		fmt.Fprintf(&b, "%s %s\n", keyStyle.Render("Qdr:"), trimLen(st.Quick, max(6, width-6)))
 	}
+	// Always reserve 2 rows for target + OH gauge so panels below Combat never jump vertically between kills.
 	if st.Opponent != "" {
 		oppLabel := st.Opponent
 		if st.OpponentLevel > 0 {
 			oppLabel = fmt.Sprintf("[L%d] %s", st.OpponentLevel, st.Opponent)
 		}
-		b.WriteString(warnStyle.Render("⚔ "+trimLen(oppLabel, max(6, width-3))) + "\n")
+		b.WriteString(warnStyle.Render("× "+trimLen(oppLabel, max(6, width-3))) + "\n")
 		b.WriteString(gradientGauge("OH", st.OpponentHP, max(1, st.OpponentHPMax), width-2, [3]int{225, 29, 72}, [3]int{251, 146, 60}) + "\n")
+	} else {
+		b.WriteString(mutedStyle.Render("· (no target)") + "\n")
+		barW := max(5, (width-2)-len("OH")-6)
+		b.WriteString(fmt.Sprintf("%s %s %s\n",
+			mutedStyle.Render("OH"),
+			truecolorGradientBar(0, barW, [3]int{45, 52, 78}, [3]int{45, 52, 78}),
+			mutedStyle.Render("  --")))
 	}
 
 	recent := a.odometer.Recent(3)

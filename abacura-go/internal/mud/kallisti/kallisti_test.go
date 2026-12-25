@@ -632,3 +632,18 @@ func TestVirtualUnknownAreaDoesNotSpawnUnknownOdometer(t *testing.T) {
 		}
 	}
 }
+
+func TestRightPanelStableHeightInAndOutOfCombat(t *testing.T) {
+	a := New()
+	a.OnGMCP("Char.Name", nil, map[string]any{"name": "Pif"})
+	a.OnGMCP("Char.Status", nil, map[string]any{"position": "Fighting", "stance": "Defensive", "alignment": 264})
+	idleLines := strings.Count(a.RenderRightPanel(28), "\n")
+
+	a.OnGMCP("Char.Combat", nil, map[string]any{
+		"fighting": true, "opponent": "an archer", "level": 95, "hp": 60, "maxhp": 100,
+	})
+	combatLines := strings.Count(a.RenderRightPanel(28), "\n")
+	if idleLines != combatLines {
+		t.Fatalf("right panel height jumped between idle (%d lines) and combat (%d lines)", idleLines, combatLines)
+	}
+}
