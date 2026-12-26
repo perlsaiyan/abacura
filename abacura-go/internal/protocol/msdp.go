@@ -46,10 +46,29 @@ func NewMSDPHandler(autoReport bool, onMessage func(MSDPMessage)) *MSDPHandler {
 func (m *MSDPHandler) Code() byte { return telnet.OptMSDP }
 
 func (m *MSDPHandler) OnWill(write func([]byte) error) {
+	// Reset stale pre-disconnect state & subscription flag so reconnects always
+	// re-subscribe to REPORTABLE_VARIABLES and never carry stale QUEUE/vitals values.
+	m.Reset()
 	_ = write([]byte{telnet.IAC, telnet.DO, telnet.OptMSDP})
 	if m.autoReport {
 		_ = m.SendCommand(write, "LIST", "REPORTABLE_VARIABLES")
 	}
+}
+
+// Reset clears cached MSDP variables and marks auto-reporting uninitialized so a
+// subsequent reconnect re-subscribes cleanly without leaking stale values (e.g. QUEUE).
+func (m *MSDPHandler) Reset() {
+	m.mu.Lock()
+	m.values = make(map[string]any)
+	m.initialized = false
+	m.mu.Unlock()
+}
+
+// SetLocal overwrites a cached MSDP variable locally (e.g. zeroing QUEUE on Menu/Dead).
+func (m *MSDPHandler) SetLocal(key string, val any) {
+	m.mu.Lock()
+	m.values[key] = val
+	m.mu.Unlock()
 }
 
 func (m *MSDPHandler) OnWont(func([]byte) error) {}

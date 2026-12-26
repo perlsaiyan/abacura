@@ -394,6 +394,13 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 		if s.Adapter != nil {
 			s.Adapter.OnMSDP(msg.Variable, msg.Value)
 		}
+		if strings.EqualFold(msg.Variable, "POSITION") {
+			pos := strings.ToLower(strings.TrimSpace(fmt.Sprint(msg.Value)))
+			if pos == "menu" || pos == "dead" {
+				s.MSDP.SetLocal("QUEUE", "0")
+				s.Queue.Notify()
+			}
+		}
 		if strings.EqualFold(msg.Variable, "QUEUE") || strings.EqualFold(msg.Variable, "OPPONENT_NAME") || strings.EqualFold(msg.Variable, "OPPONENT_NUMBER") {
 			if strings.EqualFold(msg.Variable, "QUEUE") && s.Perf != nil {
 				s.Perf.RecordMudQueue(s.serverQueueDepth())
@@ -1374,8 +1381,17 @@ func (s *Session) SessionConfig() config.SessionConfig {
 }
 
 func (s *Session) notifyAdapterDisconnect() {
+	if s.MSDP != nil {
+		s.MSDP.Reset()
+	}
+	if s.GMCP != nil {
+		s.GMCP.Reset()
+	}
 	if co, ok := s.Adapter.(mud.ConnectionObserver); ok {
 		co.OnDisconnect()
+	}
+	if s.Queue != nil {
+		s.Queue.Notify()
 	}
 }
 

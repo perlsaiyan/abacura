@@ -83,3 +83,50 @@ func TestMSDPGenericRecursiveParser(t *testing.T) {
 		t.Fatalf("unexpected exits map: %#v", exits)
 	}
 }
+
+func TestMSDPResetAndReconnectResubscribes(t *testing.T) {
+	var reportable bytes.Buffer
+	reportable.WriteByte(MSDPVar)
+	reportable.WriteString("REPORTABLE_VARIABLES")
+	reportable.WriteByte(MSDPVal)
+	reportable.WriteByte(MSDPArrayOpen)
+	reportable.WriteByte(MSDPVal)
+	reportable.WriteString("QUEUE")
+	reportable.WriteByte(MSDPArrayClose)
+
+	var queueFour bytes.Buffer
+	queueFour.WriteByte(MSDPVar)
+	queueFour.WriteString("QUEUE")
+	queueFour.WriteByte(MSDPVal)
+	queueFour.WriteString("4")
+
+	var sent [][]byte
+	write := func(p []byte) error {
+		sent = append(sent, append([]byte(nil), p...))
+		return nil
+	}
+
+	h := NewMSDPHandler(true, nil)
+	h.OnSubneg(reportable.Bytes(), write)
+	h.OnSubneg(queueFour.Bytes(), write)
+	if v, ok := h.Value("QUEUE"); !ok || v != "4" {
+		t.Fatalf("expected QUEUE=4 before disconnect, got %v (ok=%v)", v, ok)
+	}
+
+	// Simulate reconnect: OnWill must clear stale QUEUE and re-enable REPORT auto-subscription.
+	sent = nil
+	h.OnWill(write)
+	if _, ok := h.Value("QUEUE"); ok {
+		t.Fatalf("expected stale QUEUE cleared on reconnect OnWill")
+	}
+	h.OnSubneg(reportable.Bytes(), write)
+	var sawReport bool
+	for _, pkt := range sent {
+		if bytes.Contains(pkt, []byte("REPORT")) && bytes.Contains(pkt, []byte("QUEUE")) {
+			sawReport = true
+		}
+	}
+	if !sawReport {
+		t.Fatalf("expected REPORT QUEUE re-subscription after reconnect, got %d writes", len(sent))
+	}
+}

@@ -65,7 +65,17 @@ func NewGMCPHandler(clientName, clientVersion string, packages []string, onMessa
 
 func (g *GMCPHandler) Code() byte { return telnet.OptGMCP }
 
+// Reset clears cached GMCP packages and items when a session disconnects.
+func (g *GMCPHandler) Reset() {
+	g.mu.Lock()
+	g.values = make(map[string]any)
+	g.items = make(map[string][]map[string]any)
+	g.initialized = false
+	g.mu.Unlock()
+}
+
 func (g *GMCPHandler) OnWill(write func([]byte) error) {
+	g.Reset()
 	_ = write([]byte{telnet.IAC, telnet.DO, telnet.OptGMCP})
 	_ = g.Send(write, "Core.Hello", map[string]string{
 		"client":  g.clientName,
