@@ -1569,6 +1569,20 @@ func (s *Session) RemoveQueuedCmd(cmd string) int                  { return s.Qu
 func (s *Session) QueueLen() int                                   { return len(s.Queue.Snapshot().Tasks) }
 func (s *Session) GMCPValue(pkg string) (any, bool)                { return s.GMCP.Value(pkg) }
 func (s *Session) GMCPItems(loc string) []map[string]any           { return s.GMCP.Items(loc) }
+func (s *Session) SendGMCP(pkg string, payload any) error {
+	pkg = strings.TrimSpace(pkg)
+	if pkg == "" {
+		return fmt.Errorf("empty gmcp package")
+	}
+	s.mu.RLock()
+	c := s.client
+	g := s.GMCP
+	s.mu.RUnlock()
+	if c == nil || g == nil {
+		return fmt.Errorf("session not connected")
+	}
+	return g.Send(c.WriteRaw, pkg, payload)
+}
 func (s *Session) MSDPValue(v string) (any, bool)                  { return s.MSDP.Value(v) }
 func (s *Session) ListSessions() []string                          { return s.Manager.SessionNames() }
 

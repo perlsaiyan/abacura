@@ -130,3 +130,32 @@ func TestMSDPResetAndReconnectResubscribes(t *testing.T) {
 		t.Fatalf("expected REPORT QUEUE re-subscription after reconnect, got %d writes", len(sent))
 	}
 }
+
+func TestGMCPDefaultSupportsCharMetaAndSend(t *testing.T) {
+	var sent [][]byte
+	write := func(p []byte) error {
+		sent = append(sent, append([]byte(nil), p...))
+		return nil
+	}
+
+	g := NewGMCPHandler("Abacura", "2.0.0", nil, nil, nil)
+	g.OnWill(write)
+
+	var sawMetaSupport bool
+	for _, pkt := range sent {
+		if bytes.Contains(pkt, []byte("Core.Supports.Set")) && bytes.Contains(pkt, []byte(`"Char.Meta 1"`)) {
+			sawMetaSupport = true
+		}
+	}
+	if !sawMetaSupport {
+		t.Fatalf("expected Core.Supports.Set to include Char.Meta 1")
+	}
+
+	sent = nil
+	if err := g.Send(write, "Char.Meta.Get", nil); err != nil {
+		t.Fatalf("Send Char.Meta.Get failed: %v", err)
+	}
+	if len(sent) != 1 || !bytes.Contains(sent[0], []byte("Char.Meta.Get")) {
+		t.Fatalf("expected single Char.Meta.Get packet, got %d", len(sent))
+	}
+}

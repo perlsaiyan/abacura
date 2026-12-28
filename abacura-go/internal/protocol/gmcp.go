@@ -14,6 +14,7 @@ import (
 var DefaultGMCPPackages = []string{
 	"Char 1",
 	"Char.Items 1",
+	"Char.Meta 1",
 	"Char.Skills 1",
 	"Comm.Channel 1",
 	"Room 1",

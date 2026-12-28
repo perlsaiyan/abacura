@@ -78,6 +78,7 @@ func (f *fakeHost) RemoveQueuedCmd(cmd string) int                 { return f.qu
 func (f *fakeHost) QueueLen() int                                  { return len(f.queue.Snapshot().Tasks) }
 func (f *fakeHost) GMCPValue(pkg string) (any, bool)                       { return nil, false }
 func (f *fakeHost) GMCPItems(location string) []map[string]any             { return nil }
+func (f *fakeHost) SendGMCP(pkg string, payload any) error                 { return nil }
 func (f *fakeHost) MSDPValue(variable string) (any, bool)                  { return nil, false }
 func (f *fakeHost) ListSessions() []string                                 { return []string{"test"} }
 func (f *fakeHost) SendToSession(sessionName, line string) error           { return nil }

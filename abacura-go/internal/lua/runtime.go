@@ -44,6 +44,7 @@ type Host interface {
 	QueueLen() int
 	GMCPValue(pkg string) (any, bool)
 	GMCPItems(location string) []map[string]any
+	SendGMCP(pkg string, payload any) error
 	MSDPValue(variable string) (any, bool)
 	GetKV(key string) (string, bool, error)
 	SetKV(key, val string) error
@@ -1009,6 +1010,20 @@ func (rt *Runtime) registerAPI() {
 			return 1
 		}
 		L.Push(GoToLua(L, v))
+		return 1
+	}))
+	sesTbl.RawSetString("send_gmcp", L.NewFunction(func(L *glua.LState) int {
+		pkg := L.CheckString(1)
+		var payload any
+		if L.GetTop() >= 2 && L.Get(2) != glua.LNil {
+			payload = LuaToGo(L.Get(2))
+		}
+		if err := rt.host.SendGMCP(pkg, payload); err != nil {
+			L.Push(glua.LBool(false))
+			L.Push(glua.LString(err.Error()))
+			return 2
+		}
+		L.Push(glua.LBool(true))
 		return 1
 	}))
 	sesTbl.RawSetString("items", L.NewFunction(func(L *glua.LState) int {
