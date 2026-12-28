@@ -49,6 +49,8 @@ type SessionAPI interface {
 	FlushQueue(queueName string) int
 	RegisterCommand(cmd *automation.Command)
 	AddTrigger(t *automation.Trigger) (string, error)
+	AddTicker(t *automation.Ticker) string
+	SendGMCP(pkg string, payload any) error
 	AppendComms(raw, stripped string, silent bool)
 	DispatchEvent(eventType string, data any)
 	SetMapStyle(style atlas.MapStyle)

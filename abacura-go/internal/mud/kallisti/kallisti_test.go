@@ -44,6 +44,13 @@ func (t *testSessionAPI) AddTrigger(tr *automation.Trigger) (string, error) {
 	}
 	return "", nil
 }
+func (t *testSessionAPI) AddTicker(*automation.Ticker) string                    { return "" }
+func (t *testSessionAPI) SendGMCP(pkg string, _ any) error {
+	t.mu.Lock()
+	t.events = append(t.events, dispatchedEvent{name: "send_gmcp:" + pkg})
+	t.mu.Unlock()
+	return nil
+}
 func (t *testSessionAPI) AppendComms(string, string, bool)                       {}
 func (t *testSessionAPI) DispatchEvent(ev string, data any) {
 	t.mu.Lock()
@@ -645,5 +652,74 @@ func TestRightPanelStableHeightInAndOutOfCombat(t *testing.T) {
 	combatLines := strings.Count(a.RenderRightPanel(28), "\n")
 	if idleLines != combatLines {
 		t.Fatalf("right panel height jumped between idle (%d lines) and combat (%d lines)", idleLines, combatLines)
+	}
+}
+
+func TestRenderLeftPanelMetaCostsAndAutoRefresh(t *testing.T) {
+	a := New()
+	api := &testSessionAPI{w: atlas.NewWorld("kallisti", nil), triggers: automation.NewTriggerManager()}
+	a.InitSession(api)
+
+	// Login / Char.Base should automatically request Char.Meta.Get.
+	a.OnGMCP("Char.Name", nil, map[string]any{"name": "Pif"})
+	a.OnGMCP("Char.Base", nil, map[string]any{"class": "Druid", "race": "eldar", "level": 102})
+	a.OnGMCP("Char.Experience", nil, map[string]any{"experience": int64(2574000000), "hero_points": int64(49923)})
+	a.OnGMCP("Char.Group", nil, map[string]any{
+		"grouped": true, "level": 102,
+		"members": []any{
+			map[string]any{"name": "Pif", "health": 100, "stamina": 100, "is_leader": 1, "with_leader": 1},
+		},
+	})
+
+	metaReqCount := func() int {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		n := 0
+		for _, ev := range api.events {
+			if ev.name == "send_gmcp:Char.Meta.Get" {
+				n++
+			}
+		}
+		return n
+	}
+	if metaReqCount() == 0 {
+		t.Fatalf("expected Char.Meta.Get request on login Char.Base, got 0")
+	}
+
+	// Deliver Pif's live Char.Meta quotes: MP (563M/h) beats HP (567M/h) and SP (569M/h), while SP is affordable!
+	a.OnGMCP("Char.Meta", nil, map[string]any{
+		"min_level": 20, "pools_blocked": false, "max_stat_sessions": 0,
+		"pools": map[string]any{
+			"hp":      map[string]any{"xp": int64(4307461298), "gold": int64(950000), "gain_min": 3, "gain_max": 5},
+			"mana":    map[string]any{"xp": int64(6615757524), "gold": int64(950000), "gain_min": 4, "gain_max": 6},
+			"stamina": map[string]any{"xp": int64(2161183868), "gold": int64(950000), "gain_min": 3, "gain_max": 5},
+		},
+		"stats": map[string]any{
+			"str": map[string]any{"xp": int64(126341503), "gold": int64(900000), "current": 64, "max": 64},
+		},
+	})
+
+	ansiRe := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	plain := ansiRe.ReplaceAllString(a.RenderLeftPanel(28), "")
+	metaPos := strings.Index(plain, "Meta")
+	groupPos := strings.Index(plain, "Group (L102)")
+	if metaPos < 0 || groupPos < 0 || metaPos >= groupPos {
+		t.Fatalf("expected Meta section above Group (L102), metaPos=%d groupPos=%d\n%s", metaPos, groupPos, plain)
+	}
+	if !strings.Contains(plain, "★ MP") {
+		t.Fatalf("expected MP highlighted as most efficient buy (★ MP), got:\n%s", plain)
+	}
+	if !strings.Contains(plain, "SP") || !strings.Contains(plain, "✓") {
+		t.Fatalf("expected affordable SP marked with ✓, got:\n%s", plain)
+	}
+
+	// Simulate buying a meta (XP drops + Hero Points increase) after debounce window -> refreshes Char.Meta.Get!
+	a.mu.Lock()
+	a.lastMetaReqAt = time.Now().Add(-5 * time.Second)
+	a.mu.Unlock()
+	before := metaReqCount()
+	a.OnGMCP("Char.Experience", nil, map[string]any{"experience": int64(412000000), "hero_points": int64(49927)})
+	if metaReqCount() <= before {
+		t.Fatalf("expected Char.Meta.Get refresh after meta XP spend / Hero Points gain")
 	}
 }

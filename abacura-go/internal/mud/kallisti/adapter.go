@@ -39,6 +39,35 @@ type GroupMember struct {
 	WithLeader bool
 }
 
+// MetaPoolQuote holds one HMS pool entry from GMCP Char.Meta.
+type MetaPoolQuote struct {
+	XP      int64
+	Gold    int64
+	GainMin int
+	GainMax int
+}
+
+// MetaStatQuote holds one stat entry from GMCP Char.Meta.
+type MetaStatQuote struct {
+	XP      int64
+	Gold    int64
+	Current int
+	Max     int
+	QPoints int
+}
+
+// MetaInfo holds the latest live Meta Shop quote snapshot from GMCP Char.Meta.
+type MetaInfo struct {
+	HasData         bool
+	MinLevel        int
+	PoolsBlocked    bool
+	MaxStatSessions int
+	HP              MetaPoolQuote
+	MP              MetaPoolQuote
+	SP              MetaPoolQuote
+	Stats           map[string]MetaStatQuote
+}
+
 // State unifies Legends of Kallisti GMCP and MSDP telemetry into one typed structure.
 type State struct {
 	Name            string
@@ -93,6 +122,7 @@ type State struct {
 	Affects         map[string]string
 	GroupLevel      int
 	Group           []GroupMember
+	Meta            MetaInfo
 	WornItems       []map[string]any
 	MudQueue        int
 }
@@ -167,6 +197,7 @@ type Adapter struct {
 	holdAtMenu     bool
 	scanningChars  bool
 	accountChars   []AccountChar
+	lastMetaReqAt  time.Time
 }
 
 func New() *Adapter {
@@ -608,6 +639,8 @@ func (a *Adapter) OnDisconnect() {
 	a.state.RoomExits = make(map[string]string)
 	a.state.Affects = make(map[string]string)
 	a.state.Group = nil
+	a.state.Meta = MetaInfo{}
+	a.lastMetaReqAt = time.Time{}
 	a.state.MountName = ""
 	a.state.MountHP = 0
 	a.state.MountHPMax = 0
@@ -654,6 +687,8 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 		a.state.RoomExits = make(map[string]string)
 		a.state.Affects = make(map[string]string)
 		a.state.Group = nil
+		a.state.Meta = MetaInfo{}
+		a.lastMetaReqAt = time.Time{}
 		a.state.MountName = ""
 		a.state.MountHP = 0
 		a.state.MountHPMax = 0
@@ -672,6 +707,21 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 		a.vmap.Reset()
 		a.wmap.Reset()
 		a.mu.Unlock()
+	}
+
+	// Periodically refresh GMCP Char.Meta (every 3 minutes while in-game and L20+)
+	// so the left-panel Meta Costs section stays current alongside login & post-meta refreshes.
+	if api != nil {
+		api.AddTicker(&automation.Ticker{
+			Name:     "kallisti_meta_refresh",
+			Source:   "kallisti",
+			Interval: 3 * time.Minute,
+			Callback: func() {
+				if inGame() {
+					a.requestMetaRefresh(false)
+				}
+			},
+		})
 	}
 
 	// Auto-login & account-menu character switcher triggers (guarded by !inGame() so they never
@@ -1504,9 +1554,36 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 
 // --- Protocol handlers (both GMCP and MSDP supported cleanly) ---
 
+// requestMetaRefresh asks the server for a fresh GMCP Char.Meta snapshot (debounced).
+func (a *Adapter) requestMetaRefresh(force bool) {
+	a.mu.Lock()
+	api := a.api
+	atMenu := a.atMenu
+	lvl := a.state.Level
+	name := a.state.Name
+	minGap := 10 * time.Second
+	if force {
+		minGap = 1500 * time.Millisecond
+	}
+	if api == nil || atMenu || name == "" || (lvl > 0 && lvl < 20) || (!a.lastMetaReqAt.IsZero() && time.Since(a.lastMetaReqAt) < minGap) {
+		a.mu.Unlock()
+		return
+	}
+	a.lastMetaReqAt = time.Now()
+	a.mu.Unlock()
+	_ = api.SendGMCP("Char.Meta.Get", nil)
+}
+
 func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	reqMeta := false
+	reqMetaForce := false
+	defer func() {
+		a.mu.Unlock()
+		if reqMeta {
+			a.requestMetaRefresh(reqMetaForce)
+		}
+	}()
 
 	m, isMap := decoded.(map[string]any)
 	switch pkg {
@@ -1517,6 +1594,8 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 					a.state.Group = nil
 					a.state.GroupLevel = 0
 					a.state.Affects = make(map[string]string)
+					a.state.Meta = MetaInfo{}
+					a.lastMetaReqAt = time.Time{}
 					a.state.Opponent = ""
 					a.state.OpponentLevel = 0
 					a.state.OpponentNum = 0
@@ -1524,6 +1603,8 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 					a.state.ProfPts = 0
 					a.state.HasSkillPts = false
 					a.state.HasProfPts = false
+					reqMeta = true
+					reqMetaForce = true
 				}
 				a.state.Name = s
 			}
@@ -1537,10 +1618,17 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 				a.state.Race = s
 			}
 			if n, ok := intField(m, "level"); ok {
+				if a.state.Level != n {
+					reqMeta = true
+					reqMetaForce = true
+				}
 				a.state.Level = n
 			}
 			if n, ok := intField(m, "remort_laps_total"); ok {
 				a.state.Remorts = n
+			}
+			if a.state.Level >= 20 && !a.state.Meta.HasData {
+				reqMeta = true
 			}
 		}
 	case "Char.Vitals":
@@ -1655,6 +1743,8 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 		}
 	case "Char.Experience":
 		if isMap {
+			prevXP := a.state.XP
+			prevHero := a.state.HeroPts
 			if n, ok := int64Field(m, "experience"); ok {
 				a.state.XP = fixUnsigned32(n)
 			}
@@ -1667,7 +1757,59 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			if n, ok := int64Field(m, "hero_points_tnl"); ok {
 				a.state.HeroTNL = n
 			}
+			// Refresh Meta Shop costs automatically whenever XP is spent (meta/level) or Hero Points increase!
+			if (prevHero > 0 && a.state.HeroPts > prevHero) || (prevXP > 0 && a.state.XP < prevXP) {
+				reqMeta = true
+				reqMetaForce = true
+			}
 			a.odometer.Update(a.state.XP, a.state.Gold+a.state.BankGold)
+		}
+	case "Char.Meta":
+		if isMap {
+			mi := MetaInfo{
+				HasData: true,
+				Stats:   make(map[string]MetaStatQuote),
+			}
+			if n, ok := intField(m, "min_level"); ok {
+				mi.MinLevel = n
+			}
+			if b, ok := m["pools_blocked"].(bool); ok {
+				mi.PoolsBlocked = b
+			}
+			if n, ok := intField(m, "max_stat_sessions"); ok {
+				mi.MaxStatSessions = n
+			}
+			parsePool := func(raw any) MetaPoolQuote {
+				pm, ok := raw.(map[string]any)
+				if !ok {
+					return MetaPoolQuote{}
+				}
+				var q MetaPoolQuote
+				q.XP, _ = int64Field(pm, "xp")
+				q.Gold, _ = int64Field(pm, "gold")
+				q.GainMin, _ = intField(pm, "gain_min")
+				q.GainMax, _ = intField(pm, "gain_max")
+				return q
+			}
+			if pools, ok := m["pools"].(map[string]any); ok {
+				mi.HP = parsePool(pools["hp"])
+				mi.MP = parsePool(pools["mana"])
+				mi.SP = parsePool(pools["stamina"])
+			}
+			if stats, ok := m["stats"].(map[string]any); ok {
+				for _, k := range []string{"str", "int", "wis", "dex", "con", "luk"} {
+					if sm, ok := stats[k].(map[string]any); ok {
+						var sq MetaStatQuote
+						sq.XP, _ = int64Field(sm, "xp")
+						sq.Gold, _ = int64Field(sm, "gold")
+						sq.Current, _ = intField(sm, "current")
+						sq.Max, _ = intField(sm, "max")
+						sq.QPoints, _ = intField(sm, "qpoints")
+						mi.Stats[k] = sq
+					}
+				}
+			}
+			a.state.Meta = mi
 		}
 	case "Char.Combat":
 		if isMap {
@@ -2320,6 +2462,12 @@ func (a *Adapter) Snapshot() State {
 		cp.Affects[k] = v
 	}
 	cp.Group = append([]GroupMember(nil), a.state.Group...)
+	if len(a.state.Meta.Stats) > 0 {
+		cp.Meta.Stats = make(map[string]MetaStatQuote, len(a.state.Meta.Stats))
+		for k, v := range a.state.Meta.Stats {
+			cp.Meta.Stats[k] = v
+		}
+	}
 	return cp
 }
 
@@ -2429,6 +2577,10 @@ func (a *Adapter) RenderLeftPanel(width int) string {
 		}
 	}
 
+	if metaSec := renderMetaSection(st, width); metaSec != "" {
+		b.WriteString("\n" + metaSec)
+	}
+
 	if len(st.Group) > 0 {
 		b.WriteString("\n" + titleStyle.Render(fmt.Sprintf("Group (L%d)", st.GroupLevel)) + "\n")
 		for i, gm := range st.Group {
@@ -2441,6 +2593,195 @@ func (a *Adapter) RenderLeftPanel(width int) string {
 	}
 
 	return b.String()
+}
+
+// classMetaHPSWeights returns exact k5 per-class Hero Point multipliers for HP, MP, SP (enums.cpp).
+func classMetaHPSWeights(className string) (hp, mp, sp float64) {
+	switch strings.ToLower(strings.TrimSpace(className)) {
+	case "dreadlord", "ranger":
+		return 2.30, 1.30, 1.50
+	case "paladin", "valkyrie":
+		return 2.30, 1.50, 1.30
+	case "barbarian":
+		return 2.45, 0.10, 1.65
+	case "druid":
+		return 1.90, 2.35, 0.95
+	case "templar":
+		return 2.00, 2.20, 1.00
+	case "prophet":
+		return 1.70, 2.80, 0.85
+	case "wizard", "necromancer":
+		return 1.75, 2.80, 0.80
+	case "monk":
+		return 2.25, 1.50, 1.50
+	case "samurai":
+		return 2.40, 0.20, 1.95
+	case "assassin":
+		return 2.40, 0.10, 1.70
+	case "bard":
+		return 2.10, 1.70, 1.50
+	case "demoniac":
+		return 2.25, 1.60, 1.55
+	default:
+		return 2.00, 1.50, 1.50
+	}
+}
+
+func renderMetaSection(st State, width int) string {
+	mi := st.Meta
+	if !mi.HasData {
+		return ""
+	}
+	minLvl := mi.MinLevel
+	if minLvl <= 0 {
+		minLvl = 20
+	}
+	if st.Level > 0 && st.Level < minLvl {
+		return ""
+	}
+
+	type metaRow struct {
+		label     string
+		xp        int64
+		xpPerHero float64
+		eligible  bool
+		qpoints   int
+	}
+
+	wHP, wMP, wSP := classMetaHPSWeights(st.Class)
+	poolRow := func(label string, q MetaPoolQuote, w float64) metaRow {
+		avgGain := float64(q.GainMin+q.GainMax) / 2.0
+		if avgGain <= 0 {
+			avgGain = 4.0
+		}
+		avgHero := avgGain * w
+		ratio := 0.0
+		if q.XP > 0 && avgHero > 0 {
+			ratio = float64(q.XP) / avgHero
+		}
+		return metaRow{
+			label:     label,
+			xp:        q.XP,
+			xpPerHero: ratio,
+			eligible:  !mi.PoolsBlocked && q.XP > 0 && ratio > 0,
+		}
+	}
+
+	rows := []metaRow{
+		poolRow("HP", mi.HP, wHP),
+		poolRow("MP", mi.MP, wMP),
+		poolRow("SP", mi.SP, wSP),
+	}
+
+	// Include cheapest uncapped natural stat (Current < Max) if any remain (e.g. leveling alts).
+	var bestStat *metaRow
+	for _, k := range []string{"str", "int", "wis", "dex", "con", "luk"} {
+		sq, ok := mi.Stats[k]
+		if !ok || sq.XP <= 0 || sq.Max <= 0 || sq.Current >= sq.Max {
+			continue
+		}
+		// Each natural stat meta grants +10 flat Hero Points (plus any pool bonus on CON/etc.).
+		cand := metaRow{
+			label:     strings.ToUpper(k),
+			xp:        sq.XP,
+			xpPerHero: float64(sq.XP) / 10.0,
+			eligible:  sq.QPoints == 0,
+			qpoints:   sq.QPoints,
+		}
+		if bestStat == nil || cand.xpPerHero < bestStat.xpPerHero || (cand.xpPerHero == bestStat.xpPerHero && cand.xp < bestStat.xp) {
+			c := cand
+			bestStat = &c
+		}
+	}
+	if bestStat != nil {
+		rows = append(rows, *bestStat)
+	}
+
+	bestIdx := -1
+	for i, r := range rows {
+		if !r.eligible || r.xp <= 0 || r.xpPerHero <= 0 {
+			continue
+		}
+		if bestIdx == -1 || r.xpPerHero < rows[bestIdx].xpPerHero-1 ||
+			(absFloat(r.xpPerHero-rows[bestIdx].xpPerHero) <= 1 && r.xp < rows[bestIdx].xp) {
+			bestIdx = i
+		}
+	}
+
+	var b strings.Builder
+	hdr := titleStyle.Render("Meta")
+	if mi.PoolsBlocked {
+		hdr += " " + warnStyle.Render("(blocked)")
+	} else if mi.MaxStatSessions > 0 {
+		hdr += " " + keyStyle.Render(fmt.Sprintf("(MS:%d)", mi.MaxStatSessions))
+	}
+	b.WriteString(hdr + "\n")
+
+	starStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#facc15"))
+	bestRowStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#7dcfff"))
+	bestReadyStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#4ade80"))
+	readyCheckStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#4ade80"))
+
+	for i, r := range rows {
+		if r.xp <= 0 {
+			continue
+		}
+		isBest := (i == bestIdx)
+		affordable := st.XP >= r.xp && r.eligible
+		costStr := HumanFormat(float64(r.xp))
+		effStr := HumanFormat(r.xpPerHero) + "/h"
+
+		statusStr := ""
+		if affordable {
+			statusStr = readyCheckStyle.Render("✓")
+		} else if isBest && r.xp > 0 {
+			pct := int((float64(st.XP) / float64(r.xp)) * 100)
+			if pct < 0 {
+				pct = 0
+			} else if pct > 99 {
+				pct = 99
+			}
+			statusStr = mutedStyle.Render(fmt.Sprintf("%d%%", pct))
+		} else if r.qpoints > 0 {
+			statusStr = mutedStyle.Render(fmt.Sprintf("%dqp", r.qpoints))
+		}
+
+		prefix := "  "
+		if isBest {
+			prefix = starStyle.Render("★") + " "
+		}
+
+		core := fmt.Sprintf("%-3s %-6s %s", r.label, costStr, effStr)
+		if width > 0 && len(core) > width-5 {
+			core = fmt.Sprintf("%-3s %s", r.label, costStr)
+		}
+		if isBest {
+			if affordable {
+				core = bestReadyStyle.Render(core)
+			} else {
+				core = bestRowStyle.Render(core)
+			}
+		} else {
+			core = keyStyle.Render(fmt.Sprintf("%-3s", r.label)) + " " +
+				valStyle.Render(fmt.Sprintf("%-6s", costStr)) + " " +
+				mutedStyle.Render(effStr)
+		}
+
+		if statusStr != "" {
+			fmt.Fprintf(&b, "%s%s %s\n", prefix, core, statusStr)
+		} else {
+			fmt.Fprintf(&b, "%s%s\n", prefix, core)
+		}
+	}
+
+	return b.String()
+}
+
+func absFloat(v float64) float64 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 // RenderRightPanel renders Travel progress, Kallisti Combat, Equipment, and Odometer metrics.
