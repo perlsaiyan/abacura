@@ -25,7 +25,7 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/tui"
 )
 
-const version = "2.0.0-beta.2"
+var version = "1.0.0"
 
 func main() {
 	if len(os.Args) > 1 {
