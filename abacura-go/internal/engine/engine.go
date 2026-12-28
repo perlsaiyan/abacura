@@ -458,8 +458,19 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 		m.AI.Guardrails.ConfigureSession(name, sc.Autonomy, sc.RateLimitPerSec, sc.BlockedCommands)
 	}
 
+	// Register session and release m.mu BEFORE loading Lua scripts so top-level
+	// script calls (ui.panel, output, sessions.list -> m.emitUI / m.mu.RLock)
+	// can never self-deadlock against CreateSession's write lock!
+	m.sessions[name] = s
+	m.order = append(m.order, name)
+	if m.activeName == "" {
+		m.activeName = name
+	}
+	scriptDirs := append([]string(nil), m.Config.Global.ScriptDirs...)
+	m.mu.Unlock()
+
 	// Load configured global script dirs and session-specific Lua scripts.
-	for _, dir := range m.Config.Global.ScriptDirs {
+	for _, dir := range scriptDirs {
 		if dir != "" {
 			_ = os.MkdirAll(dir, 0o700)
 		}
@@ -472,7 +483,7 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 			s.OutputClient(fmt.Sprintf("[lua load error] %v", err))
 		}
 	}
-	_ = s.Lua.WatchDirs(m.Config.Global.ScriptDirs, func(path string, err error) {
+	_ = s.Lua.WatchDirs(scriptDirs, func(path string, err error) {
 		if err != nil {
 			s.OutputClient(fmt.Sprintf("[lua hot-reload error] %s: %v", path, err))
 		} else {
@@ -483,13 +494,6 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 	// Launch event-driven background runners (zero polling when idle).
 	go s.Queue.Run(sctx)
 	go s.Tickers.Run(sctx)
-
-	m.sessions[name] = s
-	m.order = append(m.order, name)
-	if m.activeName == "" {
-		m.activeName = name
-	}
-	m.mu.Unlock()
 
 	m.emitUI(UIEvent{
 		Kind:    UIEventSessionCreated,
