@@ -95,6 +95,23 @@ func (vm *VirtualMapper) Reset() {
 	vm.minimapHasAt = false
 }
 
+// recordFingerprint registers a minimap fingerprint for vnum. If a different virtual
+// room already claimed the same fingerprint (e.g. identical all-dots interior rooms on
+// the Catalaunian Fields), the fingerprint is marked ambiguous ("") so it is never used
+// to localize or warp coordinates.
+func (vm *VirtualMapper) recordFingerprint(fp, vnum string) {
+	if fp == "" || vnum == "" {
+		return
+	}
+	if existing, exists := vm.fpIndex[fp]; exists {
+		if existing != vnum {
+			vm.fpIndex[fp] = ""
+		}
+		return
+	}
+	vm.fpIndex[fp] = vnum
+}
+
 // LoadFromWorld indexes all persisted virtual rooms (`v:*`) and their saved ASCII minimap
 // fingerprints from SQLite-backed atlas.World.
 func (vm *VirtualMapper) LoadFromWorld(w *atlas.World) {
@@ -107,18 +124,18 @@ func (vm *VirtualMapper) LoadFromWorld(w *atlas.World) {
 			continue
 		}
 		if fp, ok := r.Metadata["minimap_fp"].(string); ok && fp != "" {
-			vm.fpIndex[fp] = r.Vnum
+			vm.recordFingerprint(fp, r.Vnum)
 		}
 		if fps, ok := r.Metadata["minimap_fps"].([]any); ok {
 			for _, item := range fps {
 				if fp, ok := item.(string); ok && fp != "" {
-					vm.fpIndex[fp] = r.Vnum
+					vm.recordFingerprint(fp, r.Vnum)
 				}
 			}
 		} else if fps, ok := r.Metadata["minimap_fps"].([]string); ok {
 			for _, fp := range fps {
 				if fp != "" {
-					vm.fpIndex[fp] = r.Vnum
+					vm.recordFingerprint(fp, r.Vnum)
 				}
 			}
 		}
@@ -356,35 +373,38 @@ func (vm *VirtualMapper) processMinimap(w *atlas.World, roomTitle string, lines 
 		return "", "", false
 	}
 
-	// Check if this ASCII minimap uniquely identifies an already-mapped anchored virtual room!
+	// When ALREADY anchored, trust dead-reckoning from the anchor and NEVER warp `vm.pos`
+	// via minimap fingerprints (many interior rooms share identical all-dots minimaps!).
+	// Always record and persist the fingerprint onto this room so both live memory and
+	// LoadFromWorld across restarts detect collisions and mark duplicate fingerprints ambiguous ("").
+	if vm.anchored && vm.curVnum != "" {
+		vm.recordFingerprint(fp, vm.curVnum)
+		if w != nil {
+			if r, ok := w.GetRoom(vm.curVnum); ok {
+				if r.Metadata == nil {
+					r.Metadata = make(map[string]any)
+				}
+				r.Metadata["minimap_fp"] = fp
+				r.Metadata["minimap_fps"] = appendUniqueStr(extractStringSlice(r.Metadata["minimap_fps"]), fp, 8)
+				w.UpsertRoom(r)
+			}
+		}
+		return "", "", false
+	}
+
+	// Unanchored (e.g. reconnected mid-zone): localize ONLY if this fingerprint is provably
+	// unique (`matchedVnum != ""`, not marked ambiguous by multiple rooms).
 	if matchedVnum, ok := vm.fpIndex[fp]; ok && matchedVnum != "" {
 		if zone, pos, parsed := parseVirtualVnum(matchedVnum); parsed {
 			changed := vm.curVnum != matchedVnum || !vm.anchored
-			prevVnum := vm.curVnum
 			vm.zone = zone
 			vm.pos = pos
 			vm.anchored = true
 			vm.curVnum = matchedVnum
 			if w != nil {
 				vm.upsertCurrent(w, "", "")
-				// Refresh room flags/exits cleanly on the matched room without fabricating bogus edges from unanchored prev.
-				_ = prevVnum
 			}
 			return vm.curVnum, vm.effectiveArea(), changed
-		}
-	}
-
-	// Not in index yet: if we're anchored, persist this minimap fingerprint onto the current virtual room!
-	if vm.anchored && vm.curVnum != "" && w != nil {
-		vm.fpIndex[fp] = vm.curVnum
-		r, ok := w.GetRoom(vm.curVnum)
-		if ok {
-			if r.Metadata == nil {
-				r.Metadata = make(map[string]any)
-			}
-			r.Metadata["minimap_fp"] = fp
-			r.Metadata["minimap_fps"] = appendUniqueStr(extractStringSlice(r.Metadata["minimap_fps"]), fp, 8)
-			w.UpsertRoom(r)
 		}
 	}
 	return "", "", false
@@ -594,13 +614,36 @@ func fixedVirtualAnchor(roomName string) (zone string, pos coord3, area string, 
 	switch strings.ToLower(strings.TrimSpace(roomName)) {
 	case "emerging from the strange glade":
 		return "catalaunia", coord3{0, -1, 0}, "Catalaunia", true
+	// All 10 uniquely-named Catalaunia boss tents/war rooms (verified Euclidean grid in 224.wld + 245.wld,
+	// relative to [22460] Along the River = 0,0):
+	case "within aetius' tent":
+		return "catalaunia", coord3{0, 10, 0}, "Catalaunia", true
+	case "inside the tent of aetius' advisors":
+		return "catalaunia", coord3{-1, 9, 0}, "Catalaunia", true
+	case "the tent of sangiban's war counsil":
+		return "catalaunia", coord3{-2, 7, 0}, "Catalaunia", true
+	case "inside sangiban's tent":
+		return "catalaunia", coord3{-3, 6, 0}, "Catalaunia", true
+	case "the tent of theodric the goth":
+		return "catalaunia", coord3{-3, 1, 0}, "Catalaunia", true
+	case "the gothic war counsel":
+		return "catalaunia", coord3{-2, 0, 0}, "Catalaunia", true
+	case "the ostrogoth war room":
+		return "catalaunia", coord3{11, 8, 0}, "Catalaunia", true
+	case "war room of ardaric the goth":
+		return "catalaunia", coord3{12, 7, 0}, "Catalaunia", true
+	case "the yurt of attila the hun":
+		return "catalaunia", coord3{11, 2, 0}, "Catalaunia", true
+	case "the tent of attila's shamans":
+		return "catalaunia", coord3{10, 1, 0}, "Catalaunia", true
 	}
 	return "", coord3{}, "", false
 }
 
 func inferZoneFromEntry(roomName, entryVnum string) string {
 	lr := strings.ToLower(strings.TrimSpace(roomName))
-	if strings.Contains(lr, "catalaun") || lr == "along the river" || strings.Contains(lr, "war room") {
+	if strings.Contains(lr, "catalaun") || lr == "along the river" || strings.Contains(lr, "war room") ||
+		strings.Contains(lr, "yurt") || strings.Contains(lr, "war couns") {
 		return "catalaunia"
 	}
 	if strings.Contains(lr, "strange glade") {
@@ -615,7 +658,8 @@ func inferZoneFromEntry(roomName, entryVnum string) string {
 func inferVirtualTerrain(roomName string) string {
 	lr := strings.ToLower(strings.TrimSpace(roomName))
 	switch {
-	case strings.Contains(lr, "war room") || strings.Contains(lr, "tent") || strings.Contains(lr, "pavilion"):
+	case strings.Contains(lr, "war room") || strings.Contains(lr, "tent") || strings.Contains(lr, "yurt") ||
+		strings.Contains(lr, "war couns") || strings.Contains(lr, "pavilion"):
 		return "Inside"
 	case strings.Contains(lr, "river"):
 		return "Water"

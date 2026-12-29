@@ -212,3 +212,72 @@ func TestVirtualMapper_FixedAnchorMoveDoesNotDoubleAdvanceOrPoisonNoMagic(t *tes
 		t.Fatalf("expected stale NoMagic on v:catalaunia:0,0 to be cleared by live header, got ok=%v no_magic=%v", ok, river.NoMagic)
 	}
 }
+
+func TestVirtualMapper_IdenticalInteriorMinimapDoesNotWarpOrMislocalize(t *testing.T) {
+	w := atlas.NewWorld("kallisti", nil)
+	defer w.Close()
+
+	a := New()
+	a.InitSession(&testSessionAPI{w: w})
+
+	// 1. Anchor cleanly at Emerging from the Strange Glade -> v:catalaunia:0,-1, then north to 0,0.
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "?", "name": "Emerging from the Strange Glade", "area": "Unknown", "terrain": "Field",
+		"exits": map[string]any{"north": "?", "south": "?"},
+	})
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "?", "name": "Along the River", "area": "Unknown", "terrain": "Field",
+		"exits": map[string]any{"north": "?", "east": "?", "west": "?"},
+	})
+	a.OnLine("You ride north.", "You ride north.")
+	if got := a.Snapshot().RoomVnum; got != "v:catalaunia:0,0" {
+		t.Fatalf("start vnum = %q, want v:catalaunia:0,0", got)
+	}
+
+	// 2. Walk east across three interior field rooms that all have the EXACT SAME all-dots minimap.
+	identicalMM := []string{
+		"      .............",
+		"      .............",
+		"      ......@......",
+		"      .............",
+		"      .............",
+		"",
+		"On the Catalaunian Fields                              12pm |    N",
+	}
+	for step, wantVnum := range []string{"v:catalaunia:1,0", "v:catalaunia:2,0", "v:catalaunia:3,0"} {
+		a.OnGMCP("Room.Info", nil, map[string]any{
+			"num": "?", "name": "On the Catalaunian Fields", "area": "Unknown", "terrain": "Field",
+			"exits": map[string]any{"north": "?", "east": "?", "south": "?", "west": "?"},
+		})
+		a.OnLine("You ride east.", "You ride east.")
+		for _, line := range identicalMM {
+			a.OnLine(line, line)
+		}
+		if got := a.Snapshot().RoomVnum; got != wantVnum {
+			t.Fatalf("step %d: vnum = %q, want %q (identical minimap must not warp anchored dead-reckoning)", step+1, got, wantVnum)
+		}
+	}
+
+	// 3. Reconnecting unanchored in an identical all-dots room must NOT falsely snap to v:catalaunia:1,0.
+	a2 := New()
+	a2.InitSession(&testSessionAPI{w: w})
+	a2.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "?", "name": "On the Catalaunian Fields", "area": "Unknown", "terrain": "Field",
+		"exits": map[string]any{"north": "?", "east": "?", "south": "?", "west": "?"},
+	})
+	for _, line := range identicalMM {
+		a2.OnLine(line, line)
+	}
+	if a2.vmap.anchored {
+		t.Fatalf("expected ambiguous all-dots minimap not to anchor unanchored session, got vnum=%q", a2.Snapshot().RoomVnum)
+	}
+
+	// 4. Stepping into any uniquely-named Catalaunia boss room immediately snaps to its exact Euclidean anchor!
+	a2.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "?", "name": "The Yurt of Attila the Hun", "area": "Unknown", "terrain": "Inside",
+		"exits": map[string]any{"west": "?"},
+	})
+	if got := a2.Snapshot().RoomVnum; got != "v:catalaunia:11,2" {
+		t.Fatalf("boss room anchor vnum = %q, want v:catalaunia:11,2", got)
+	}
+}
