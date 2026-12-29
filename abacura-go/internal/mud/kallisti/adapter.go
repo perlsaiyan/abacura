@@ -2466,8 +2466,9 @@ var (
 	portalVerbNeedsArg = map[string]bool{
 		"enter": true, "climb": true, "board": true, "crawl": true,
 		"cross": true, "jump": true, "leap": true, "step": true,
-		"pass": true, "pull": true, "push": true, "touch": true,
-		"move": true, "scale": true, "swim": true, "dive": true,
+		"pass": true, "pull": true, "push": true, "turn": true,
+		"press": true, "touch": true, "move": true, "scale": true,
+		"swim": true, "dive": true,
 	}
 	portalStandaloneVerb = map[string]bool{
 		"in": true, "out": true, "leave": true, "dive": true,
@@ -2476,7 +2477,7 @@ var (
 		"north": true, "south": true, "east": true, "west": true, "up": true, "down": true,
 		"n": true, "s": true, "e": true, "w": true, "u": true, "d": true,
 	}
-	rePortalMissing = regexp.MustCompile(`(?i)^(?:You do(?: not|n't) see (?:that|an? .+) here\.|(?:Enter|Climb|Board|Crawl|Cross|Jump|Leap|Touch|Pull|Push) what\?|There is no .+ here\.|You can't (?:enter|climb|board) that\.)`)
+	rePortalMissing = regexp.MustCompile(`(?i)^(?:You do(?: not|n't) see (?:that|an? .+) here\.|You can't find this item!|(?:Enter|Climb|Board|Crawl|Cross|Jump|Leap|Touch|Pull|Push|Turn|Press) what\?|There is no .+ here\.|You can't (?:enter|climb|board) that\.)`)
 )
 
 func normalizePortalCommand(raw string) string {
