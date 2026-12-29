@@ -362,6 +362,12 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 					}
 				}
 			}
+			if strings.EqualFold(msg.Package, "Server") {
+				// 2s Server heartbeat (uptime/time/queue/prompt): notify queue if needed,
+				// but skip FTS5 log bloat & UI churn (same as MSDP SERVER_TIME/UPTIME).
+				s.Queue.Notify()
+				return
+			}
 			if m.Store != nil {
 				raw := fmt.Sprintf("!GMCP_%s=%s", msg.Package, string(msg.Raw))
 				m.Store.LogAsync(storage.LogEntry{

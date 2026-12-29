@@ -12,12 +12,14 @@ import (
 
 // DefaultGMCPPackages are requested during Core.Supports.Set unless overridden by config.
 var DefaultGMCPPackages = []string{
+	"Account 1",
 	"Char 1",
 	"Char.Items 1",
 	"Char.Meta 1",
 	"Char.Skills 1",
 	"Comm.Channel 1",
 	"Room 1",
+	"Server 1",
 }
 
 // GMCPMessage represents a decoded GMCP packet.
