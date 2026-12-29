@@ -1521,6 +1521,11 @@ func (s *Session) SendRawCommand(cmd string) {
 		s.Perf.RecordCommandSent(s.serverQueueDepth(), time.Now())
 	}
 	if !pw && cmd != "" {
+		if co, ok := s.Adapter.(mud.CommandObserver); ok {
+			co.OnCommandSent(cmd)
+		}
+	}
+	if !pw && cmd != "" {
 		// Echo user command in subtle italic gray.
 		echo := "\x1b[3;90m» " + cmd + "\x1b[0m"
 		s.appendScrollback(OutputLine{

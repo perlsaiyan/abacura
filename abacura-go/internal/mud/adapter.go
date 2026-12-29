@@ -105,6 +105,13 @@ type ConnectionObserver interface {
 	OnDisconnect()
 }
 
+// CommandObserver is an optional interface implemented by MUD adapters that want
+// notifications whenever a non-password command is sent to the MUD (e.g., to auto-learn
+// portal / custom traversal exits such as `enter portal` in Atlas).
+type CommandObserver interface {
+	OnCommandSent(cmd string)
+}
+
 // Factory constructs a fresh Adapter instance for a session.
 type Factory func() Adapter
 

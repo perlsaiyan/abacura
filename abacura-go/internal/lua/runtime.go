@@ -1159,6 +1159,31 @@ func (rt *Runtime) registerAPI() {
 		L.Push(out)
 		return 1
 	}))
+	atlasTbl.RawSetString("set_exit", L.NewFunction(func(L *glua.LState) int {
+		w := rt.host.World()
+		if w == nil {
+			L.Push(glua.LBool(false))
+			return 1
+		}
+		fromVnum := L.CheckString(1)
+		dir := L.CheckString(2)
+		toVnum := L.CheckString(3)
+		door := L.OptString(4, "")
+		cmds := L.OptString(5, "")
+		L.Push(glua.LBool(w.SetExit(fromVnum, dir, toVnum, door, cmds)))
+		return 1
+	}))
+	atlasTbl.RawSetString("delete_exit", L.NewFunction(func(L *glua.LState) int {
+		w := rt.host.World()
+		if w == nil {
+			L.Push(glua.LBool(false))
+			return 1
+		}
+		fromVnum := L.CheckString(1)
+		dir := L.CheckString(2)
+		L.Push(glua.LBool(w.DeleteExit(fromVnum, dir)))
+		return 1
+	}))
 	L.SetGlobal("atlas", atlasTbl)
 
 	// ui.* — custom sidebar panels rendered in both standalone and daemon/attach TUIs.

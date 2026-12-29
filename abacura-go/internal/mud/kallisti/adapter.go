@@ -198,6 +198,9 @@ type Adapter struct {
 	scanningChars  bool
 	accountChars   []AccountChar
 	lastMetaReqAt  time.Time
+	lastPortalCmd  string
+	lastPortalFrom string
+	lastPortalAt   time.Time
 }
 
 func New() *Adapter {
@@ -1937,6 +1940,7 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 			}
 			a.atMenu = false
 			a.enteredOnce = true
+			prevVnum := a.state.RoomVnum
 			prevArea := a.state.AreaName
 			if s, ok := strField(m, "name"); ok {
 				a.state.RoomName = s
@@ -1974,6 +1978,7 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 				a.vmap.OnRealRoom(rawVnum)
 				a.wmap.OnRoomChange(rawVnum)
 				a.upsertRoomFromStateLocked()
+				a.maybeLearnPortalExitLocked(prevVnum, rawVnum)
 			}
 			if a.state.AreaName != "" && !strings.EqualFold(a.state.AreaName, "Unknown") &&
 				a.state.AreaName != prevArea && a.state.AreaName != a.odometer.ActiveMission() {
@@ -2235,9 +2240,13 @@ func (a *Adapter) OnLine(raw, stripped string) {
 	api := a.api
 	a.watcher.OnLine(raw, stripped, area)
 	a.parseSkillProfPointsLocked(stripped)
+	prunedMsg := a.maybePruneStalePortalLocked(stripped, time.Now())
 	sellEv := a.detectSellEventLocked(stripped, time.Now())
 	a.mu.Unlock()
 
+	if api != nil && prunedMsg != "" {
+		api.OutputClient(prunedMsg)
+	}
 	if api != nil && sellEv != nil {
 		api.DispatchEvent("kallisti.sell", sellEv)
 	}
@@ -2451,6 +2460,143 @@ func (a *Adapter) upsertRoomFromStateLocked() {
 		}
 	}
 	w.UpsertRoom(existing)
+}
+
+var (
+	portalVerbNeedsArg = map[string]bool{
+		"enter": true, "climb": true, "board": true, "crawl": true,
+		"cross": true, "jump": true, "leap": true, "step": true,
+		"pass": true, "pull": true, "push": true, "touch": true,
+		"move": true, "scale": true, "swim": true, "dive": true,
+	}
+	portalStandaloneVerb = map[string]bool{
+		"in": true, "out": true, "leave": true, "dive": true,
+	}
+	standardCardinalDirs = map[string]bool{
+		"north": true, "south": true, "east": true, "west": true, "up": true, "down": true,
+		"n": true, "s": true, "e": true, "w": true, "u": true, "d": true,
+	}
+	rePortalMissing = regexp.MustCompile(`(?i)^(?:You do(?: not|n't) see (?:that|an? .+) here\.|(?:Enter|Climb|Board|Crawl|Cross|Jump|Leap|Touch|Pull|Push) what\?|There is no .+ here\.|You can't (?:enter|climb|board) that\.)`)
+)
+
+func normalizePortalCommand(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	verb := strings.ToLower(fields[0])
+	if standardCardinalDirs[verb] {
+		return ""
+	}
+	if len(fields) == 1 {
+		if portalStandaloneVerb[verb] {
+			return verb
+		}
+		return ""
+	}
+	if portalVerbNeedsArg[verb] {
+		return strings.ToLower(strings.Join(fields, " "))
+	}
+	return ""
+}
+
+// OnCommandSent observes outgoing MUD commands so non-cardinal portal/traversal commands
+// (e.g. `enter portal`, `enter tree`, `climb ladder`, `board ship`) can be automatically
+// recorded as custom Atlas exits whenever they move the player to a different room.
+func (a *Adapter) OnCommandSent(cmd string) {
+	norm := normalizePortalCommand(cmd)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if norm == "" {
+		// A non-portal command (e.g. `north`, `recall`, `home`) clears any stale pending portal.
+		if strings.TrimSpace(cmd) != "" {
+			a.lastPortalCmd = ""
+			a.lastPortalFrom = ""
+			a.lastPortalAt = time.Time{}
+		}
+		return
+	}
+	if a.state.RoomVnum == "" || a.state.RoomVnum == "?" {
+		return
+	}
+	a.lastPortalCmd = norm
+	a.lastPortalFrom = a.state.RoomVnum
+	a.lastPortalAt = time.Now()
+}
+
+func (a *Adapter) maybeLearnPortalExitLocked(prevVnum, newVnum string) {
+	if a.api == nil || a.lastPortalCmd == "" {
+		return
+	}
+	if prevVnum == "" || prevVnum == "?" || newVnum == "" || newVnum == "?" || prevVnum == newVnum {
+		return
+	}
+	if a.lastPortalFrom != prevVnum || time.Since(a.lastPortalAt) > 5*time.Second {
+		a.lastPortalCmd = ""
+		a.lastPortalFrom = ""
+		return
+	}
+	cmd := a.lastPortalCmd
+	a.lastPortalCmd = ""
+	a.lastPortalFrom = ""
+	a.lastPortalAt = time.Time{}
+
+	w := a.api.World()
+	if w == nil {
+		return
+	}
+	prevRoom, ok := w.GetRoom(prevVnum)
+	if !ok {
+		return
+	}
+	// Do not add a duplicate portal exit if a standard cardinal exit already leads to newVnum.
+	for dir, ex := range prevRoom.Exits {
+		if standardCardinalDirs[strings.ToLower(dir)] && ex.ToVnum == newVnum {
+			return
+		}
+	}
+	if existing, exists := prevRoom.Exits[cmd]; exists && existing.ToVnum == newVnum && existing.Commands == cmd {
+		return
+	}
+	if w.SetExit(prevVnum, cmd, newVnum, "", cmd) {
+		a.api.OutputClient(fmt.Sprintf("# [atlas] Learned portal exit: [%s] -> [%s] via '%s'", prevVnum, newVnum, cmd))
+	}
+}
+
+func (a *Adapter) maybePruneStalePortalLocked(stripped string, now time.Time) string {
+	if a.api == nil || a.lastPortalCmd == "" || a.lastPortalFrom == "" {
+		return ""
+	}
+	if now.Sub(a.lastPortalAt) > 2500*time.Millisecond {
+		return ""
+	}
+	if !rePortalMissing.MatchString(strings.TrimSpace(stripped)) {
+		return ""
+	}
+	cmd := a.lastPortalCmd
+	from := a.lastPortalFrom
+	a.lastPortalCmd = ""
+	a.lastPortalFrom = ""
+	a.lastPortalAt = time.Time{}
+
+	if standardCardinalDirs[strings.ToLower(cmd)] {
+		return ""
+	}
+	w := a.api.World()
+	if w == nil {
+		return ""
+	}
+	r, ok := w.GetRoom(from)
+	if !ok {
+		return ""
+	}
+	if _, exists := r.Exits[cmd]; !exists {
+		return ""
+	}
+	if w.DeleteExit(from, cmd) {
+		return fmt.Sprintf("# [atlas] Removed stale portal exit '%s' from [%s] (no longer present).", cmd, from)
+	}
+	return ""
 }
 
 func (a *Adapter) Snapshot() State {
