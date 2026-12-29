@@ -1287,22 +1287,29 @@ func (m *AppModel) View() tea.View {
 	searchH := m.searchHeight()
 	bodyH := max(5, m.height-1-commsH-confirmH-searchH-1-2)
 
+	activeSV := m.ensureView(m.activeSession)
+	hasTileOverlay := (rightW > 0 && activeSV.mapStyle == atlas.MapStyleTiles) ||
+		(m.previewImage != nil && (m.gfxProtocol == graphics.ProtocolKitty || m.gfxProtocol == graphics.ProtocolSixel))
+
 	var sections []string
 	sections = append(sections, m.renderTabBar())
 
 	if m.showComms {
-		sections = append(sections, m.renderCommsBar(commsH))
+		commsPane := m.renderCommsBar(commsH)
+		if hasTileOverlay {
+			commsPane = stampAntiScrollPadding(commsPane, 1)
+		}
+		sections = append(sections, commsPane)
 	}
 
 	var rowParts []string
-	activeSV := m.ensureView(m.activeSession)
-	hasTileOverlay := rightW > 0 && activeSV.mapStyle == atlas.MapStyleTiles
+	bodyY := 1 + commsH
 	if leftW > 0 {
-		lkey := fmt.Sprintf("%s|%dx%d|%s|%v|%d|%s", m.theme.Name, leftW, bodyH, m.dragTarget, hasTileOverlay, activeSV.leftGen, activeSV.vitals.RoomVnum)
+		lkey := fmt.Sprintf("%s|%dx%d|%d|%s|%v|%d|%s", m.theme.Name, leftW, bodyH, bodyY, m.dragTarget, hasTileOverlay, activeSV.leftGen, activeSV.vitals.RoomVnum)
 		if activeSV.leftPaneKey != lkey {
 			leftPane := m.renderLeftSidebar(leftW, bodyH)
 			if hasTileOverlay {
-				leftPane = stampAntiScrollPadding(leftPane, true)
+				leftPane = stampAntiScrollPadding(leftPane, bodyY)
 			}
 			activeSV.leftPaneCache = leftPane
 			activeSV.leftPaneKey = lkey
@@ -1313,13 +1320,13 @@ func (m *AppModel) View() tea.View {
 	if rightW > 0 {
 		worldVer, roomCount := m.backend.WorldVersion(m.activeSession)
 		mapH := m.effectiveMapHeight(bodyH)
-		rkey := fmt.Sprintf("%s|%dx%d|%s|%v|%d|%s|%s|%d|%d|%d|%d",
-			m.theme.Name, rightW, bodyH, m.dragTarget, hasTileOverlay, activeSV.rightGen,
+		rkey := fmt.Sprintf("%s|%dx%d|%d|%s|%v|%d|%s|%s|%d|%d|%d|%d",
+			m.theme.Name, rightW, bodyH, bodyY, m.dragTarget, hasTileOverlay, activeSV.rightGen,
 			activeSV.vitals.RoomVnum, activeSV.mapStyle, mapH, m.tileZoom, worldVer, roomCount)
 		if activeSV.rightPaneKey != rkey {
 			rightPane := m.renderRightSidebar(rightW, bodyH)
 			if hasTileOverlay {
-				rightPane = stampAntiScrollPadding(rightPane, false)
+				rightPane = stampAntiScrollPadding(rightPane, bodyY)
 			}
 			activeSV.rightPaneCache = rightPane
 			activeSV.rightPaneKey = rkey
@@ -1891,25 +1898,45 @@ func makeMapDivider(width int) string {
 	return strings.Repeat("─", side) + label + strings.Repeat("─", right)
 }
 
-var antiScrollBlanks = [3]string{" ", "\u00a0", "\u2800"}
+// 14 standard 1-cell Unicode blank space characters (14x14 = 196 globally unique row signatures).
+var antiScrollBlanks = [14]string{
+	" ",      // U+0020 SPACE
+	"\u00a0", // U+00A0 NO-BREAK SPACE
+	"\u2002", // U+2002 EN SPACE
+	"\u2003", // U+2003 EM SPACE
+	"\u2004", // U+2004 THREE-PER-EM SPACE
+	"\u2005", // U+2005 FOUR-PER-EM SPACE
+	"\u2006", // U+2006 SIX-PER-EM SPACE
+	"\u2007", // U+2007 FIGURE SPACE
+	"\u2008", // U+2008 PUNCTUATION SPACE
+	"\u2009", // U+2009 THIN SPACE
+	"\u200a", // U+200A HAIR SPACE
+	"\u202f", // U+202F NARROW NO-BREAK SPACE
+	"\u205f", // U+205F MEDIUM MATHEMATICAL SPACE
+	"\u2800", // U+2800 BRAILLE PATTERN BLANK
+}
 
 // stampAntiScrollPadding replaces the invisible 1-cell left/right padding spaces inside a
-// bordered sidebar with row-unique blank Unicode spaces ({SPACE, NBSP, BRAILLE BLANK}).
-// Because ultraviolet's hard-scroll optimizer hashes cell text per row, stamping unique
-// blank cells outside the tea.Image box prevents CSI S / DeleteLine hardware scrolling
-// from shifting or slicing Sixel/iTerm2/Kitty map overlays when the center MUD pane scrolls.
-func stampAntiScrollPadding(pane string, highDigits bool) string {
+// bordered box (CommsBar, Left/Right Sidebars) with globally unique per-row blank Unicode
+// spaces (196 distinct combinations keyed by absolute screen row yOffset+i).
+// Because ultraviolet's hard-scroll optimizer only seeds scroll hunks from cross-row hash
+// matches, ensuring no two screen rows share the same blank signature completely prevents
+// CSI S / CSI M / DECSTBM hardware scrolling from shifting or slicing Kitty/Sixel/iTerm2
+// map overlays when either the Comms bar or center MUD output scrolls.
+func stampAntiScrollPadding(pane string, yOffset int) string {
 	lines := strings.Split(pane, "\n")
+	n := len(antiScrollBlanks)
+	mod := n * n
 	for i, line := range lines {
 		if i == 0 || i == len(lines)-1 {
 			continue
 		}
-		code := i % 9
-		if highDigits {
-			code = (i / 9) % 9
+		code := (yOffset + i) % mod
+		if code < 0 {
+			code += mod
 		}
-		leftBlank := antiScrollBlanks[code/3]
-		rightBlank := antiScrollBlanks[code%3]
+		leftBlank := antiScrollBlanks[code/n]
+		rightBlank := antiScrollBlanks[code%n]
 
 		if idx := strings.Index(line, "│"); idx >= 0 {
 			pos := idx + len("│")

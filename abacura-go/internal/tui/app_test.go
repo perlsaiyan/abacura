@@ -1,13 +1,17 @@
 package tui
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	uv "github.com/charmbracelet/ultraviolet"
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
@@ -546,5 +550,100 @@ func TestCtrlFScrollbackSearchFlow(t *testing.T) {
 	}
 	if _, tot, _ := sv.scroll.SearchStatus(); tot != 0 {
 		t.Fatalf("expected search cleared after Esc, got tot=%d", tot)
+	}
+}
+
+func TestAntiScrollPaddingBlocksHardScroll(t *testing.T) {
+	// 1. Every blank character in antiScrollBlanks must occupy exactly 1 terminal cell.
+	for i, ch := range antiScrollBlanks {
+		if w := lipgloss.Width(ch); w != 1 {
+			t.Fatalf("antiScrollBlanks[%d] (%U) has width %d, want 1", i, []rune(ch)[0], w)
+		}
+	}
+
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.FilePath = filepath.Join(dir, "config.toml")
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	m := NewAppModel(mgr)
+	const W, H = 140, 44
+	m.Update(tea.WindowSizeMsg{Width: W, Height: H})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF4}) // open Comms bar above map!
+	m.Update(EngineMsg{Event: engine.UIEvent{Kind: engine.UIEventMapStyle, Session: "null", MapStyle: atlas.MapStyleTiles}})
+
+	sv := m.ensureView("null")
+	for i := 0; i < 60; i++ {
+		sv.scroll.Append(fmt.Sprintf("Initial MUD combat line %03d: You hit an armored warhorse for %d damage.", i, 100+i))
+	}
+	for i := 0; i < 12; i++ {
+		m.Update(EngineMsg{Event: engine.UIEvent{
+			Kind:    engine.UIEventComms,
+			Session: "null",
+			Raw:     fmt.Sprintf("[18:00] <Gossip: Sanla> 'comms message #%02d'", i),
+		}})
+	}
+
+	var out bytes.Buffer
+	rend := uv.NewTerminalRenderer(&out, []string{"TERM=xterm-256color"})
+	rend.SetFullscreen(true)
+	rend.SetScrollOptim(true)
+	rend.Resize(W, H)
+
+	renderFrame := func() string {
+		out.Reset()
+		v := m.View()
+		buf := uv.NewScreenBuffer(W, H)
+		uv.NewStyledString(v.Content).Draw(&buf, buf.Bounds())
+		rend.Render(buf.RenderBuffer)
+		_ = rend.Flush()
+		return out.String()
+	}
+
+	// Hardware scroll sequences (DECSTBM r, ScrollUp S, ScrollDown T, InsertLine L, DeleteLine M)
+	reHardScroll := regexp.MustCompile(`\x1b\[[0-9;]*[STLM]|\x1b\[\d+;\d+r`)
+
+	// Frame 0: initial full paint
+	_ = renderFrame()
+
+	// Test 1: Comms bar scrolling by 1, 2, 3 lines while tile map is visible
+	for step := 1; step <= 4; step++ {
+		m.Update(EngineMsg{Event: engine.UIEvent{
+			Kind:    engine.UIEventComms,
+			Session: "null",
+			Raw:     fmt.Sprintf("[18:01] <Gossip: Rujur> 'new comms #%d'", step),
+		}})
+		diff := renderFrame()
+		if match := reHardScroll.FindString(diff); match != "" {
+			t.Fatalf("comms scroll step %d emitted hardware scroll sequence %q (would slice map overlay!)", step, match)
+		}
+	}
+
+	// Test 2: Center MUD pane scrolling by 1, 3, and 9 lines (9 previously collided with i%9!)
+	for _, n := range []int{1, 3, 9, 12} {
+		for k := 0; k < n; k++ {
+			sv.scroll.Append(fmt.Sprintf("Scroll batch +%d line %d: A swordsman is engulfed in your gas breath.", n, k))
+		}
+		diff := renderFrame()
+		if match := reHardScroll.FindString(diff); match != "" {
+			t.Fatalf("center scroll +%d emitted hardware scroll sequence %q (would slice map overlay!)", n, match)
+		}
+	}
+
+	// Test 3: Same with left sidebar hidden (F2) so only right sidebar + Comms bar provide anti-scroll stamps!
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF2})
+	_ = renderFrame()
+	for _, n := range []int{1, 9} {
+		for k := 0; k < n; k++ {
+			sv.scroll.Append(fmt.Sprintf("No-left scroll +%d line %d: You extract some pristine bone.", n, k))
+		}
+		diff := renderFrame()
+		if match := reHardScroll.FindString(diff); match != "" {
+			t.Fatalf("no-left center scroll +%d emitted hardware scroll sequence %q", n, match)
+		}
 	}
 }
