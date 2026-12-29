@@ -3,6 +3,7 @@ package kallisti
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"regexp"
@@ -2774,6 +2775,102 @@ func classMetaHPSWeights(className string) (hp, mp, sp float64) {
 	}
 }
 
+// classMetaPoolScaling returns exact k5 regen_rates.cpp base-pool scaling factors:
+// hpDiv for hit_base_bonus (5/6/7), mpTier for mana_base_bonus (1..4), spMult for stamina_base_bonus (1.0/1.1/1.2).
+func classMetaPoolScaling(className string) (hpDiv float64, mpTier int, spMult float64) {
+	switch strings.ToLower(strings.TrimSpace(className)) {
+	case "dreadlord", "paladin", "ranger", "samurai":
+		return 5.0, 2, 1.1
+	case "fighter":
+		return 5.0, 1, 1.1
+	case "barbarian":
+		return 5.0, 1, 1.2
+	case "valkyrie", "champion":
+		return 6.0, 2, 1.1
+	case "monk", "monastic", "bard":
+		return 6.0, 2, 1.2
+	case "assassin", "thief":
+		return 6.0, 1, 1.2
+	case "templar", "priest":
+		return 6.0, 3, 1.0
+	case "demoniac":
+		return 6.0, 4, 1.0
+	case "druid":
+		return 7.0, 3, 1.0
+	case "prophet", "wizard", "necromancer", "necruid", "mage":
+		return 7.0, 4, 1.0
+	case "pacifist":
+		return 7.0, 1, 1.2
+	default:
+		return 6.0, 2, 1.1
+	}
+}
+
+// statMetaHeroValue computes the exact Hero Points gained from +1 natural stat at current level
+// (flat +10 plus permanent HP/MP/SP pool deltas from k5 regen_rates.cpp).
+func statMetaHeroValue(statKey string, st State, wHP, wMP, wSP float64) float64 {
+	h := 10.0
+	sq, ok := st.Meta.Stats[statKey]
+	if !ok {
+		return h
+	}
+	lvl := st.Level
+	if lvl <= 0 {
+		lvl = 99
+	}
+	hpDiv, mpTier, spMult := classMetaPoolScaling(st.Class)
+
+	conHP := func(con int) int {
+		cm := float64(con)/2.0 + math.Sqrt(float64(con)*4.0)
+		b := int(cm * float64(lvl) / hpDiv)
+		if b < lvl {
+			b = lvl
+		}
+		return b + con*2
+	}
+	manaBonus := func(intel, wis int) int {
+		wm := float64(wis)/5.5 + math.Sqrt(float64(wis)*1.5)
+		im := 0.5 + math.Sqrt(float64(intel)/2.8)
+		switch mpTier {
+		case 1:
+			return int((im/4.0 + wm/4.0) * float64(lvl) / 5.0)
+		case 2:
+			return int((im/3.0 + wm*0.66) * float64(lvl) / 3.5)
+		case 3:
+			return int((im/2.0 + wm) * float64(lvl) / 2.0)
+		default:
+			return int((im + wm) * float64(lvl) / 2.0)
+		}
+	}
+	stamBonus := func(dex, con int) int {
+		return int(float64(lvl+dex+con) * spMult)
+	}
+
+	curInt := st.Meta.Stats["int"].Current
+	curWis := st.Meta.Stats["wis"].Current
+	curDex := st.Meta.Stats["dex"].Current
+	curCon := st.Meta.Stats["con"].Current
+
+	switch statKey {
+	case "con":
+		dhp := conHP(sq.Current+1) - conHP(sq.Current)
+		dsp := stamBonus(curDex, sq.Current+1) - stamBonus(curDex, sq.Current)
+		h += float64(dhp)*wHP + float64(dsp)*wSP
+	case "wis":
+		dmp := manaBonus(curInt, sq.Current+1) - manaBonus(curInt, sq.Current)
+		h += float64(dmp) * wMP
+	case "int":
+		dmp := manaBonus(sq.Current+1, curWis) - manaBonus(sq.Current, curWis)
+		h += float64(dmp) * wMP
+	case "dex":
+		dsp := stamBonus(sq.Current+1, curCon) - stamBonus(sq.Current, curCon)
+		h += float64(dsp) * wSP
+	case "str", "luk":
+		// Flat +10 Hero Points (no base HP/MP/SP pool formula in k5 regen_rates.cpp).
+	}
+	return h
+}
+
 func renderMetaSection(st State, width int) string {
 	mi := st.Meta
 	if !mi.HasData {
@@ -2820,18 +2917,18 @@ func renderMetaSection(st State, width int) string {
 		poolRow("SP", mi.SP, wSP),
 	}
 
-	// Include cheapest uncapped natural stat (Current < Max) if any remain (e.g. leveling alts).
+	// Include best-efficiency uncapped natural stat (Current < Max) if any remain (e.g. leveling alts).
 	var bestStat *metaRow
-	for _, k := range []string{"str", "int", "wis", "dex", "con", "luk"} {
+	for _, k := range []string{"con", "wis", "dex", "int", "str", "luk"} {
 		sq, ok := mi.Stats[k]
 		if !ok || sq.XP <= 0 || sq.Max <= 0 || sq.Current >= sq.Max {
 			continue
 		}
-		// Each natural stat meta grants +10 flat Hero Points (plus any pool bonus on CON/etc.).
+		heroVal := statMetaHeroValue(k, st, wHP, wMP, wSP)
 		cand := metaRow{
 			label:     strings.ToUpper(k),
 			xp:        sq.XP,
-			xpPerHero: float64(sq.XP) / 10.0,
+			xpPerHero: float64(sq.XP) / heroVal,
 			eligible:  sq.QPoints == 0,
 			qpoints:   sq.QPoints,
 		}

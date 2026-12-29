@@ -723,3 +723,55 @@ func TestRenderLeftPanelMetaCostsAndAutoRefresh(t *testing.T) {
 		t.Fatalf("expected Char.Meta.Get refresh after meta XP spend / Hero Points gain")
 	}
 }
+
+func TestMetaSection_PrefersCONOverINTForDreadlord(t *testing.T) {
+	a := New()
+	a.OnGMCP("Char.Base", nil, map[string]any{"level": 65, "class": "Dreadlord"})
+	a.OnGMCP("Char.Experience", nil, map[string]any{"experience": int64(140000000), "hero_points": int64(11605)})
+	a.OnGMCP("Char.Meta", nil, map[string]any{
+		"min_level": 20, "pools_blocked": false, "max_stat_sessions": 9,
+		"pools": map[string]any{
+			"hp":      map[string]any{"xp": int64(3826869), "gold": int64(113750), "gain_min": 4, "gain_max": 8},
+			"mana":    map[string]any{"xp": int64(1065784), "gold": int64(113750), "gain_min": 2, "gain_max": 4},
+			"stamina": map[string]any{"xp": int64(2213184), "gold": int64(113750), "gain_min": 3, "gain_max": 6},
+		},
+		"stats": map[string]any{
+			"con": map[string]any{"xp": int64(1196157), "gold": int64(175000), "current": 22, "max": 26},
+			"dex": map[string]any{"xp": int64(540553), "gold": int64(175000), "current": 14, "max": 22},
+			"int": map[string]any{"xp": int64(409836), "gold": int64(175000), "current": 11, "max": 16},
+			"str": map[string]any{"xp": int64(1196157), "gold": int64(157500), "current": 22, "max": 30},
+			"wis": map[string]any{"xp": int64(881362), "gold": int64(175000), "current": 19, "max": 19},
+		},
+	})
+
+	ansiRe := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	plain := ansiRe.ReplaceAllString(a.RenderLeftPanel(28), "")
+	// CON 22->23 gives +10 flat + 12 HP*2.30 + 1 SP*1.50 = 39.1 hero (~30.6K/h), beating INT (41.0K/h) & STR (119.6K/h)!
+	if !strings.Contains(plain, "★ CON") {
+		t.Fatalf("expected CON highlighted as best stat buy (★ CON), got:\n%s", plain)
+	}
+	if !strings.Contains(plain, "30.6K/h") {
+		t.Fatalf("expected CON efficiency 30.6K/h, got:\n%s", plain)
+	}
+
+	// Once CON/INT/DEX/WIS are capped, STR should still be evaluated and shown!
+	a.OnGMCP("Char.Meta", nil, map[string]any{
+		"min_level": 20, "pools_blocked": false, "max_stat_sessions": 9,
+		"pools": map[string]any{
+			"hp":      map[string]any{"xp": int64(3826869), "gold": int64(113750), "gain_min": 4, "gain_max": 8},
+			"mana":    map[string]any{"xp": int64(1065784), "gold": int64(113750), "gain_min": 2, "gain_max": 4},
+			"stamina": map[string]any{"xp": int64(2213184), "gold": int64(113750), "gain_min": 3, "gain_max": 6},
+		},
+		"stats": map[string]any{
+			"con": map[string]any{"xp": int64(1196157), "gold": int64(175000), "current": 26, "max": 26},
+			"dex": map[string]any{"xp": int64(540553), "gold": int64(175000), "current": 22, "max": 22},
+			"int": map[string]any{"xp": int64(409836), "gold": int64(175000), "current": 16, "max": 16},
+			"str": map[string]any{"xp": int64(1196157), "gold": int64(157500), "current": 22, "max": 30},
+			"wis": map[string]any{"xp": int64(881362), "gold": int64(175000), "current": 19, "max": 19},
+		},
+	})
+	plain2 := ansiRe.ReplaceAllString(a.RenderLeftPanel(28), "")
+	if !strings.Contains(plain2, "★ STR") || !strings.Contains(plain2, "119.6K/h") {
+		t.Fatalf("expected STR highlighted when only STR remains uncapped, got:\n%s", plain2)
+	}
+}
