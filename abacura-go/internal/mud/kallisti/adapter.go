@@ -2831,8 +2831,8 @@ func (a *Adapter) RenderLeftPanel(width int) string {
 	b.WriteString(hpGradientGauge("HP", st.HP, st.HPMax, width-2) + "\n")
 	b.WriteString(gradientGauge("MP", st.MP, st.MPMax, width-2, [3]int{99, 102, 241}, [3]int{56, 189, 248}) + "\n")
 	b.WriteString(gradientGauge("SP", st.SP, st.SPMax, width-2, [3]int{217, 119, 6}, [3]int{252, 211, 77}) + "\n")
-	if st.MountName != "" && st.MountSPMax > 0 {
-		b.WriteString(gradientGauge("MT", st.MountSP, st.MountSPMax, width-2, [3]int{16, 185, 129}, [3]int{110, 231, 183}) + "\n")
+	if st.MountName != "" && (st.MountHPMax > 0 || st.MountSPMax > 0) {
+		b.WriteString(mountDualGauge(st.MountHP, st.MountHPMax, st.MountSP, st.MountSPMax, width-2) + "\n")
 	}
 	if showHero, earned, span := rebasedHeroProgress(st.Level, st.HeroPts, st.HeroTNL); showHero {
 		b.WriteString(gradientGauge("HR", int(earned), int(span), width-2, [3]int{168, 85, 247}, [3]int{236, 72, 153}) + "\n")
@@ -3450,19 +3450,58 @@ func gradientGauge(label string, cur, maxVal, width int, cStart, cEnd [3]int) st
 	return fmt.Sprintf("%s %s %3d%%", keyStyle.Render(label), bar, int(pct*100))
 }
 
+func hpGradientColors(pct float64) ([3]int, [3]int) {
+	switch {
+	case pct < 0.35:
+		return [3]int{225, 29, 72}, [3]int{251, 113, 133}
+	case pct < 0.70:
+		return [3]int{245, 158, 11}, [3]int{253, 224, 71}
+	default:
+		return [3]int{45, 212, 191}, [3]int{74, 222, 128}
+	}
+}
+
 func hpGradientGauge(label string, cur, maxVal, width int) string {
 	pct := 1.0
 	if maxVal > 0 {
 		pct = float64(cur) / float64(maxVal)
 	}
-	switch {
-	case pct < 0.35:
-		return gradientGauge(label, cur, maxVal, width, [3]int{225, 29, 72}, [3]int{251, 113, 133})
-	case pct < 0.70:
-		return gradientGauge(label, cur, maxVal, width, [3]int{245, 158, 11}, [3]int{253, 224, 71})
-	default:
-		return gradientGauge(label, cur, maxVal, width, [3]int{45, 212, 191}, [3]int{74, 222, 128})
+	cStart, cEnd := hpGradientColors(pct)
+	return gradientGauge(label, cur, maxVal, width, cStart, cEnd)
+}
+
+// mountDualGauge renders mount HP (left, HP severity gradient) and mount SP (right, SP amber gradient)
+// on a single compact line aligned flush with HP/MP/SP gauges.
+func mountDualGauge(hp, hpMax, sp, spMax, width int) string {
+	spStart, spEnd := [3]int{217, 119, 6}, [3]int{252, 211, 77}
+	if hpMax > 0 && spMax <= 0 {
+		return hpGradientGauge("MT", hp, hpMax, width)
 	}
+	if spMax > 0 && hpMax <= 0 {
+		return gradientGauge("MT", sp, spMax, width, spStart, spEnd)
+	}
+	if hpMax <= 0 && spMax <= 0 {
+		return fmt.Sprintf("%s %s", keyStyle.Render("MT"), mutedStyle.Render("--"))
+	}
+	hpPct := float64(hp) / float64(hpMax)
+	spPct := float64(sp) / float64(spMax)
+	hpStart, hpEnd := hpGradientColors(hpPct)
+
+	// Layout: "MT <hpBar> 100% <spBar> 100%" => 14 fixed cells + hpBarW + spBarW == width.
+	avail := width - 14
+	if avail >= 4 {
+		hpBarW := (avail + 1) / 2
+		spBarW := avail / 2
+		hpBar := truecolorGradientBar(hpPct, hpBarW, hpStart, hpEnd)
+		spBar := truecolorGradientBar(spPct, spBarW, spStart, spEnd)
+		return fmt.Sprintf("%s %s %3d%% %s %3d%%",
+			keyStyle.Render("MT"), hpBar, int(hpPct*100), spBar, int(spPct*100))
+	}
+	barW := max(2, (width-10)/2)
+	hpBar := truecolorGradientBar(hpPct, barW, hpStart, hpEnd)
+	spBar := truecolorGradientBar(spPct, barW, spStart, spEnd)
+	return fmt.Sprintf("%s %s%3d %s%3d",
+		keyStyle.Render("MT"), hpBar, int(hpPct*100), spBar, int(spPct*100))
 }
 
 func renderGroupMemberRow(gm GroupMember, width int) string {

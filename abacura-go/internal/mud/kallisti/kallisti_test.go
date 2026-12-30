@@ -827,3 +827,38 @@ func TestHiddenExitPreservedAndClosedDoorBackfilled(t *testing.T) {
 		t.Fatalf("expected 878 south door back-filled to 879 with Closes=true, got %+v", r878.Exits["south"])
 	}
 }
+
+func TestRenderLeftPanelMountDualGauge(t *testing.T) {
+	a := New()
+	a.OnGMCP("Char.Vitals", nil, map[string]any{
+		"hp": 9600, "maxhp": 9600, "mana": 8000, "maxmana": 10000, "stamina": 5000, "maxstamina": 5000,
+	})
+	a.OnGMCP("Char.Mount", nil, map[string]any{
+		"mounted": true, "name": "the fire drake",
+		"health": 15000, "maxhealth": 20000, // 75%
+		"stamina": 1800, "maxstamina": 2000, // 90%
+	})
+
+	ansiRe := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	plain := ansiRe.ReplaceAllString(a.RenderLeftPanel(28), "")
+
+	var hpLine, mtLine string
+	for _, line := range strings.Split(plain, "\n") {
+		if strings.HasPrefix(line, "HP ") {
+			hpLine = line
+		}
+		if strings.HasPrefix(line, "MT ") {
+			mtLine = line
+		}
+	}
+	if mtLine == "" {
+		t.Fatalf("expected MT line in RenderLeftPanel, got:\n%s", plain)
+	}
+	if !strings.Contains(mtLine, "75%") || !strings.Contains(mtLine, "90%") {
+		t.Fatalf("expected MT line to show both HP (75%%) and SP (90%%), got %q", mtLine)
+	}
+	if len([]rune(mtLine)) != len([]rune(hpLine)) {
+		t.Fatalf("expected MT line width (%d) to match HP line width (%d):\nHP: %q\nMT: %q",
+			len([]rune(mtLine)), len([]rune(hpLine)), hpLine, mtLine)
+	}
+}
