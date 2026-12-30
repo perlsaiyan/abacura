@@ -358,4 +358,15 @@ func TestVirtualMapper_RevisitRepairsExitsAndCompletesReciprocalLinks(t *testing
 	if r10.Exits["east"].ToVnum != "v:catalaunia:2,0" {
 		t.Fatalf("expected 1,0 east exit linked to v:catalaunia:2,0, got %+v", r10.Exits["east"])
 	}
+
+	// Same-room refresh (`look` -> GMCP Room.Info + room header without moving) should also reconcile exits.
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "?", "name": "On the Catalaunian Fields", "area": "Unknown", "terrain": "Field",
+		"exits": map[string]any{"west": "?"},
+	})
+	a.OnLine("On the Catalaunian Fields                              12pm | W -+-", "On the Catalaunian Fields                              12pm | W -+-")
+	r20, _ := w.GetRoom("v:catalaunia:2,0")
+	if _, stillNorth := r20.Exits["north"]; stillNorth {
+		t.Fatalf("expected same-room refresh (`look`) to remove dropped north exit on v:catalaunia:2,0, got %+v", r20.Exits)
+	}
 }

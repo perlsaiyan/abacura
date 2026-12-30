@@ -775,3 +775,55 @@ func TestMetaSection_PrefersCONOverINTForDreadlord(t *testing.T) {
 		t.Fatalf("expected STR highlighted when only STR remains uncapped, got:\n%s", plain2)
 	}
 }
+
+func TestHiddenExitPreservedAndClosedDoorBackfilled(t *testing.T) {
+	w := atlas.NewWorld("kallisti", nil)
+	defer w.Close()
+
+	a := New()
+	a.InitSession(&testSessionAPI{w: w})
+
+	// 1. Hidden exit ([894] Pantry -> down -> [896] A Wine Cellar): Room.Info omits `down`.
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "894", "name": "Pantry", "area": "North Pole", "terrain": "Inside",
+		"exits": map[string]any{"north": "893"},
+	})
+	a.OnCommandSent("d")
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "896", "name": "A Wine Cellar", "area": "North Pole", "terrain": "Inside",
+		"exits": map[string]any{"up": "894"},
+	})
+	r894, ok := w.GetRoom("894")
+	if !ok || r894.Exits["down"].ToVnum != "896" {
+		t.Fatalf("expected learned hidden down exit 894->896, got %+v", r894.Exits)
+	}
+
+	// Revisiting 894 (where Room.Info still omits hidden `down`) must preserve the learned hidden exit!
+	a.OnCommandSent("u")
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "894", "name": "Pantry", "area": "North Pole", "terrain": "Inside",
+		"exits": map[string]any{"north": "893"},
+	})
+	r894, _ = w.GetRoom("894")
+	if r894.Exits["down"].ToVnum != "896" {
+		t.Fatalf("expected hidden down exit 894->896 preserved on revisit, got %+v", r894.Exits)
+	}
+
+	// 2. Closed door ([878] south="C") -> visiting [879] (north="878") back-fills 878's south ToVnum="879"!
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "878", "name": "The War Room", "area": "North Pole", "terrain": "Inside",
+		"exits": map[string]any{"north": "877", "south": "C"},
+	})
+	r878, _ := w.GetRoom("878")
+	if !r878.Exits["south"].Closes || r878.Exits["south"].ToVnum != "" {
+		t.Fatalf("expected closed unlinked south exit on 878 initially, got %+v", r878.Exits["south"])
+	}
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "879", "name": "The Grinch's Chamber", "area": "North Pole", "terrain": "Inside",
+		"exits": map[string]any{"north": "878"},
+	})
+	r878, _ = w.GetRoom("878")
+	if r878.Exits["south"].ToVnum != "879" || !r878.Exits["south"].Closes {
+		t.Fatalf("expected 878 south door back-filled to 879 with Closes=true, got %+v", r878.Exits["south"])
+	}
+}

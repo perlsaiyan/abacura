@@ -259,6 +259,12 @@ func (vm *VirtualMapper) OnLine(w *atlas.World, stripped string) (string, string
 			vm.minimapBuf = nil
 			vm.minimapHasAt = false
 		}
+		// Same-room refresh (e.g. `look` or exit change without moving): reconcile current virtual room exits
+		// when the room header matches our anchored room name.
+		if vm.anchored && vm.curVnum != "" && w != nil && len(vm.pending.exits) > 0 &&
+			(roomTitle == "" || vm.pending.name == "" || strings.EqualFold(roomTitle, vm.pending.name)) {
+			vm.upsertCurrent(w, "", "")
+		}
 		return "", "", false
 	}
 

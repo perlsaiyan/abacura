@@ -199,9 +199,12 @@ type Adapter struct {
 	scanningChars  bool
 	accountChars   []AccountChar
 	lastMetaReqAt  time.Time
-	lastPortalCmd  string
-	lastPortalFrom string
-	lastPortalAt   time.Time
+	lastPortalCmd    string
+	lastPortalFrom   string
+	lastPortalAt     time.Time
+	lastCardinalDir  string
+	lastCardinalFrom string
+	lastCardinalAt   time.Time
 }
 
 func New() *Adapter {
@@ -1980,6 +1983,7 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 				a.wmap.OnRoomChange(rawVnum)
 				a.upsertRoomFromStateLocked()
 				a.maybeLearnPortalExitLocked(prevVnum, rawVnum)
+				a.maybeLearnCardinalExitLocked(prevVnum, rawVnum)
 			}
 			if a.state.AreaName != "" && !strings.EqualFold(a.state.AreaName, "Unknown") &&
 				a.state.AreaName != prevArea && a.state.AreaName != a.odometer.ActiveMission() {
@@ -2404,6 +2408,41 @@ func applyRoomFlags(r *atlas.Room, flags map[string]bool) {
 	r.NoRecall = r.NoRecall || flags["Warded"]
 }
 
+func isHiddenExit(ex atlas.Exit) bool {
+	if ex.Metadata == nil {
+		return false
+	}
+	v, ok := ex.Metadata["hidden"]
+	if !ok {
+		return false
+	}
+	b, ok := v.(bool)
+	return ok && b
+}
+
+func normalizeCardinalCommand(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) != 1 {
+		return ""
+	}
+	switch strings.ToLower(fields[0]) {
+	case "n", "north":
+		return "north"
+	case "s", "south":
+		return "south"
+	case "e", "east":
+		return "east"
+	case "w", "west":
+		return "west"
+	case "u", "up":
+		return "up"
+	case "d", "down":
+		return "down"
+	default:
+		return ""
+	}
+}
+
 func (a *Adapter) upsertRoomFromStateLocked() {
 	if a.api == nil || a.state.RoomVnum == "" || a.state.RoomVnum == "?" {
 		return
@@ -2435,12 +2474,17 @@ func (a *Adapter) upsertRoomFromStateLocked() {
 		existing.Terrain = a.state.RoomTerrain
 	}
 	existing.LastVisited = time.Now()
+	type doorBackfill struct {
+		nbrVnum string
+		revDir  string
+	}
+	var backfills []doorBackfill
 	if len(a.state.RoomExits) > 0 {
 		// Replace standard cardinal exits with fresh server exits so stale directions never linger,
-		// while preserving custom/portal exits (e.g. door/commands) on other directions.
+		// while preserving custom/portal exits and learned hidden exits (e.g. EX_HIDDEN trapdoors).
 		for _, d := range []string{"north", "south", "east", "west", "up", "down"} {
 			if _, ok := a.state.RoomExits[d]; !ok {
-				if cur, exists := existing.Exits[d]; exists && cur.Commands == "" {
+				if cur, exists := existing.Exits[d]; exists && cur.Commands == "" && !isHiddenExit(cur) {
 					delete(existing.Exits, d)
 				}
 			}
@@ -2449,6 +2493,9 @@ func (a *Adapter) upsertRoomFromStateLocked() {
 			ex := existing.Exits[dir]
 			ex.FromVnum = a.state.RoomVnum
 			ex.Direction = dir
+			if isHiddenExit(ex) {
+				delete(ex.Metadata, "hidden")
+			}
 			if toVal == "L" {
 				ex.Locks = true
 				ex.Closes = true
@@ -2456,11 +2503,23 @@ func (a *Adapter) upsertRoomFromStateLocked() {
 				ex.Closes = true
 			} else if toVal != "" && toVal != "?" {
 				ex.ToVnum = toVal
+				// If the destination room already exists with an unlinked reverse door exit (e.g. closed "C"/"L"),
+				// back-fill its ToVnum back to this room so the map and pathfinder stay connected!
+				if rev, okRev := reverseDir[dir]; okRev {
+					if nbr, hasNbr := w.GetRoom(toVal); hasNbr {
+						if nbrEx, hasRev := nbr.Exits[rev]; hasRev && nbrEx.ToVnum == "" {
+							backfills = append(backfills, doorBackfill{nbrVnum: toVal, revDir: rev})
+						}
+					}
+				}
 			}
 			existing.Exits[dir] = ex
 		}
 	}
 	w.UpsertRoom(existing)
+	for _, bf := range backfills {
+		w.SetExit(bf.nbrVnum, bf.revDir, a.state.RoomVnum, "", "")
+	}
 }
 
 var (
@@ -2507,23 +2566,93 @@ func normalizePortalCommand(raw string) string {
 // recorded as custom Atlas exits whenever they move the player to a different room.
 func (a *Adapter) OnCommandSent(cmd string) {
 	norm := normalizePortalCommand(cmd)
+	cardDir := normalizeCardinalCommand(cmd)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if cardDir != "" {
+		a.lastPortalCmd = ""
+		a.lastPortalFrom = ""
+		a.lastPortalAt = time.Time{}
+		if a.state.RoomVnum != "" && a.state.RoomVnum != "?" {
+			a.lastCardinalDir = cardDir
+			a.lastCardinalFrom = a.state.RoomVnum
+			a.lastCardinalAt = time.Now()
+		}
+		return
+	}
 	if norm == "" {
-		// A non-portal command (e.g. `north`, `recall`, `home`) clears any stale pending portal.
+		// A non-portal command (e.g. `recall`, `home`) clears any stale pending portal/cardinal move.
 		if strings.TrimSpace(cmd) != "" {
 			a.lastPortalCmd = ""
 			a.lastPortalFrom = ""
 			a.lastPortalAt = time.Time{}
+			a.lastCardinalDir = ""
+			a.lastCardinalFrom = ""
+			a.lastCardinalAt = time.Time{}
 		}
 		return
 	}
+	a.lastCardinalDir = ""
+	a.lastCardinalFrom = ""
+	a.lastCardinalAt = time.Time{}
 	if a.state.RoomVnum == "" || a.state.RoomVnum == "?" {
 		return
 	}
 	a.lastPortalCmd = norm
 	a.lastPortalFrom = a.state.RoomVnum
 	a.lastPortalAt = time.Now()
+}
+
+// maybeLearnCardinalExitLocked resolves hidden cardinal exits (EX_HIDDEN, omitted from GMCP Room.Info)
+// and unlinked closed/locked door exits whenever walking a cardinal direction moves between two numeric rooms.
+func (a *Adapter) maybeLearnCardinalExitLocked(prevVnum, newVnum string) {
+	if a.api == nil || a.lastCardinalDir == "" {
+		return
+	}
+	if prevVnum == "" || prevVnum == "?" || newVnum == "" || newVnum == "?" || prevVnum == newVnum {
+		return
+	}
+	if a.lastCardinalFrom != prevVnum || time.Since(a.lastCardinalAt) > 5*time.Second {
+		a.lastCardinalDir = ""
+		a.lastCardinalFrom = ""
+		return
+	}
+	dir := a.lastCardinalDir
+	a.lastCardinalDir = ""
+	a.lastCardinalFrom = ""
+	a.lastCardinalAt = time.Time{}
+
+	w := a.api.World()
+	if w == nil {
+		return
+	}
+	prevRoom, ok := w.GetRoom(prevVnum)
+	if !ok {
+		return
+	}
+	ex, exists := prevRoom.Exits[dir]
+	if exists && ex.ToVnum == newVnum {
+		return
+	}
+	if !exists {
+		ex = atlas.Exit{
+			FromVnum:  prevVnum,
+			Direction: dir,
+			ToVnum:    newVnum,
+			MaxLevel:  110,
+			Metadata:  map[string]any{"hidden": true},
+		}
+		if prevRoom.Exits == nil {
+			prevRoom.Exits = make(map[string]atlas.Exit)
+		}
+		prevRoom.Exits[dir] = ex
+		w.UpsertRoom(prevRoom)
+		a.api.OutputClient(fmt.Sprintf("# [atlas] Learned hidden exit: [%s] -%s-> [%s]", prevVnum, dir, newVnum))
+		return
+	}
+	if ex.ToVnum == "" {
+		w.SetExit(prevVnum, dir, newVnum, "", "")
+	}
 }
 
 func (a *Adapter) maybeLearnPortalExitLocked(prevVnum, newVnum string) {
