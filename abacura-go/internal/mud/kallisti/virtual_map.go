@@ -444,7 +444,17 @@ func (vm *VirtualMapper) upsertCurrent(w *atlas.World, fromVnum, moveDir string)
 		existing.Metadata["vz"] = vm.pos.z
 	}
 
-	// Reconcile server exits (keep existing resolved ToVnum links for valid directions).
+	// Reconcile server exits: drop stale cardinal exits no longer reported by the server,
+	// snap same-zone virtual links to exact Euclidean neighbors on revisit, and complete
+	// reciprocal links on adjacent rooms/stubs so the map never shows half-corridors.
+	type recipUpdate struct {
+		nbrVnum string
+		revDir  string
+	}
+	var recips []recipUpdate
+	sameZonePrefix := virtualVnumPrefix + vm.zone + ":"
+	tmpZonePrefix := virtualVnumPrefix + "tmp_"
+
 	if len(vm.pending.exits) > 0 {
 		for _, d := range []string{"north", "south", "east", "west", "up", "down"} {
 			if _, ok := vm.pending.exits[d]; !ok {
@@ -463,12 +473,22 @@ func (vm *VirtualMapper) upsertCurrent(w *atlas.World, fromVnum, moveDir string)
 			} else if val == "C" {
 				ex.Closes = true
 			}
-			// Auto-link to already-mapped adjacent virtual coordinate in the same zone!
-			if ex.ToVnum == "" {
-				if delta, ok := dirDelta[dir]; ok {
-					cand := vm.formatCoordVnum(coord3{vm.pos.x + delta.x, vm.pos.y + delta.y, vm.pos.z + delta.z})
-					if _, hasNbr := w.GetRoom(cand); hasNbr {
+			// Snap to exact adjacent Euclidean virtual coordinate when unlinked or pointing to a stale same-zone/tmp vnum.
+			if delta, ok := dirDelta[dir]; ok {
+				cand := vm.formatCoordVnum(coord3{vm.pos.x + delta.x, vm.pos.y + delta.y, vm.pos.z + delta.z})
+				if nbr, hasNbr := w.GetRoom(cand); hasNbr {
+					if ex.ToVnum == "" || strings.HasPrefix(ex.ToVnum, sameZonePrefix) || strings.HasPrefix(ex.ToVnum, tmpZonePrefix) {
 						ex.ToVnum = cand
+					}
+					if rev, okRev := reverseDir[dir]; okRev {
+						if nbrEx, hasRev := nbr.Exits[rev]; hasRev {
+							if nbrEx.ToVnum == "" || (nbrEx.ToVnum != vm.curVnum && (strings.HasPrefix(nbrEx.ToVnum, sameZonePrefix) || strings.HasPrefix(nbrEx.ToVnum, tmpZonePrefix))) {
+								recips = append(recips, recipUpdate{nbrVnum: cand, revDir: rev})
+							}
+						} else if nbr.LastVisited.IsZero() {
+							// Unvisited scanned stub: connect reciprocal corridor back to this visited room.
+							recips = append(recips, recipUpdate{nbrVnum: cand, revDir: rev})
+						}
 					}
 				}
 			}
@@ -494,6 +514,11 @@ func (vm *VirtualMapper) upsertCurrent(w *atlas.World, fromVnum, moveDir string)
 	// Link forward exit from previous room -> current room.
 	if fromVnum != "" && moveDir != "" {
 		w.SetExit(fromVnum, moveDir, vm.curVnum, "", "")
+	}
+
+	// Complete reciprocal links on already-mapped neighbors & scanned stubs.
+	for _, rc := range recips {
+		w.SetExit(rc.nbrVnum, rc.revDir, vm.curVnum, "", "")
 	}
 }
 
@@ -535,12 +560,37 @@ func (vm *VirtualMapper) recordScannedNeighbor(w *atlas.World, dir, nbrName stri
 			}
 		}
 		w.UpsertRoom(nbr)
-	} else if nbr.Name == "" && nbrName != "" {
-		nbr.Name = nbrName
-		if nbr.Terrain == "" {
-			nbr.Terrain = inferVirtualTerrain(nbrName)
+	} else {
+		dirty := false
+		if nbr.Name == "" && nbrName != "" {
+			nbr.Name = nbrName
+			if nbr.Terrain == "" {
+				nbr.Terrain = inferVirtualTerrain(nbrName)
+			}
+			dirty = true
 		}
-		w.UpsertRoom(nbr)
+		if rev, okRev := reverseDir[dir]; okRev {
+			if nbr.Exits == nil {
+				nbr.Exits = make(map[string]atlas.Exit)
+			}
+			if curRev, hasRev := nbr.Exits[rev]; hasRev {
+				if curRev.ToVnum == "" {
+					curRev.ToVnum = vm.curVnum
+					nbr.Exits[rev] = curRev
+					dirty = true
+				}
+			} else if nbr.LastVisited.IsZero() {
+				nbr.Exits[rev] = atlas.Exit{
+					FromVnum:  nbrVnum,
+					Direction: rev,
+					ToVnum:    vm.curVnum,
+				}
+				dirty = true
+			}
+		}
+		if dirty {
+			w.UpsertRoom(nbr)
+		}
 	}
 	w.SetExit(vm.curVnum, dir, nbrVnum, "", "")
 }

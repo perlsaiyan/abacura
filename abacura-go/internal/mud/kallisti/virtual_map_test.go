@@ -2,6 +2,7 @@ package kallisti
 
 import (
 	"testing"
+	"time"
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 )
@@ -279,5 +280,82 @@ func TestVirtualMapper_IdenticalInteriorMinimapDoesNotWarpOrMislocalize(t *testi
 	})
 	if got := a2.Snapshot().RoomVnum; got != "v:catalaunia:11,2" {
 		t.Fatalf("boss room anchor vnum = %q, want v:catalaunia:11,2", got)
+	}
+}
+
+func TestVirtualMapper_RevisitRepairsExitsAndCompletesReciprocalLinks(t *testing.T) {
+	w := atlas.NewWorld("kallisti", nil)
+	defer w.Close()
+
+	// Seed a stale room at v:catalaunia:1,0 with a bogus west link, an extra south exit, and an unlinked east exit.
+	w.UpsertRoom(atlas.Room{
+		MUD:         "kallisti",
+		Vnum:        "v:catalaunia:1,0",
+		AreaName:    "Catalaunia",
+		Name:        "On the Catalaunian Fields",
+		LastVisited: time.Now(),
+		Exits: map[string]atlas.Exit{
+			"west":  {FromVnum: "v:catalaunia:1,0", Direction: "west", ToVnum: "v:catalaunia:99,99"},
+			"south": {FromVnum: "v:catalaunia:1,0", Direction: "south", ToVnum: "v:catalaunia:1,-1"},
+			"east":  {FromVnum: "v:catalaunia:1,0", Direction: "east", ToVnum: ""},
+		},
+	})
+	// Seed a scanned-only stub at v:catalaunia:1,1 that only knew its west exit.
+	w.UpsertRoom(atlas.Room{
+		MUD:      "kallisti",
+		Vnum:     "v:catalaunia:1,1",
+		AreaName: "Catalaunia",
+		Name:     "On the Catalaunian Fields",
+		Exits: map[string]atlas.Exit{
+			"west": {FromVnum: "v:catalaunia:1,1", Direction: "west", ToVnum: "v:catalaunia:0,1"},
+		},
+	})
+
+	a := New()
+	a.InitSession(&testSessionAPI{w: w})
+
+	// Anchor at 0,-1 -> north to 0,0 -> east into 1,0 (which only has north/west/east).
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "?", "name": "Emerging from the Strange Glade", "area": "Unknown", "terrain": "Field",
+		"exits": map[string]any{"north": "?", "south": "?"},
+	})
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "?", "name": "Along the River", "area": "Unknown", "terrain": "Field",
+		"exits": map[string]any{"north": "?", "east": "?", "west": "?"},
+	})
+	a.OnLine("You ride north.", "You ride north.")
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "?", "name": "On the Catalaunian Fields", "area": "Unknown", "terrain": "Field",
+		"exits": map[string]any{"north": "?", "west": "?", "east": "?"},
+	})
+	a.OnLine("You ride east.", "You ride east.")
+
+	r10, ok := w.GetRoom("v:catalaunia:1,0")
+	if !ok {
+		t.Fatalf("expected v:catalaunia:1,0 in world")
+	}
+	if _, stillSouth := r10.Exits["south"]; stillSouth {
+		t.Fatalf("expected stale south exit to be deleted on revisit, got %+v", r10.Exits)
+	}
+	if r10.Exits["west"].ToVnum != "v:catalaunia:0,0" {
+		t.Fatalf("expected stale west exit repaired to v:catalaunia:0,0, got %+v", r10.Exits["west"])
+	}
+	if r10.Exits["north"].ToVnum != "v:catalaunia:1,1" {
+		t.Fatalf("expected north exit linked to v:catalaunia:1,1, got %+v", r10.Exits["north"])
+	}
+	// Stub at 1,1 should now have its reciprocal south exit -> 1,0 so there is no half-corridor!
+	r11, _ := w.GetRoom("v:catalaunia:1,1")
+	if r11.Exits["south"].ToVnum != "v:catalaunia:1,0" {
+		t.Fatalf("expected scanned stub 1,1 reciprocal south -> v:catalaunia:1,0, got %+v", r11.Exits)
+	}
+	// Visiting 2,0 from another direction should also repair 1,0's unlinked east -> 2,0!
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "?", "name": "On the Catalaunian Fields", "area": "Unknown", "terrain": "Field",
+		"exits": map[string]any{"north": "?", "west": "?"},
+	})
+	a.OnLine("You ride east.", "You ride east.")
+	r10, _ = w.GetRoom("v:catalaunia:1,0")
+	if r10.Exits["east"].ToVnum != "v:catalaunia:2,0" {
+		t.Fatalf("expected 1,0 east exit linked to v:catalaunia:2,0, got %+v", r10.Exits["east"])
 	}
 }
