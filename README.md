@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/abacura-banner.png" alt="Abacura — Modern Terminal MUD Client" width="100%">
+</p>
+
 # Abacura
 
 **Abacura** (named after *Farancia abacura*, the mud snake) is a modern, high-performance terminal MUD client built in **Go** ([`abacura-go/`](abacura-go/)).
@@ -38,6 +42,12 @@
 ```bash
 cd abacura-go
 go build -o bin/abacura ./cmd/abacura
+```
+
+Install Linux app icons & `.desktop` launcher (icons for Linux PNG, Windows `.ico`, macOS `.icns`, and Discord/web avatar live in [`assets/icons/`](assets/icons/)):
+
+```bash
+./abacura-go/scripts/install-desktop.sh
 ```
 
 Run the test suite (with race detector):

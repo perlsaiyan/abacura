@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Abacura
+GenericName=MUD Client
+Comment=Modern, high-performance terminal MUD client built in Go
+Exec=abacura
+Icon=abacura
+Terminal=true
+Categories=Game;RolePlaying;Network;ConsoleOnly;
+Keywords=mud;telnet;terminal;gmcp;msdp;rpg;client;
+StartupNotify=false
+StartupWMClass=abacura
+Actions=Attach;
+
+[Desktop Action Attach]
+Name=Attach to Abacura Daemon
+Exec=abacura attach
