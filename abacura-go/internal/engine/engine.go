@@ -25,6 +25,7 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/sound"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/storage"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/telnet"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/version"
 )
 
 // UIEventKind identifies updates pushed from the engine to the Bubble Tea TUI.
@@ -333,7 +334,7 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 		return s.serverQueueDepth()
 	})
 
-	s.GMCP = protocol.NewGMCPHandler("Abacura", "2.0.0", sc.GMCPPackages,
+	s.GMCP = protocol.NewGMCPHandler("Abacura", version.Version, sc.GMCPPackages,
 		func(msg protocol.GMCPMessage) {
 			if strings.HasPrefix(msg.Package, "Char.") || strings.HasPrefix(msg.Package, "Room.") {
 				s.clearPasswordMode()

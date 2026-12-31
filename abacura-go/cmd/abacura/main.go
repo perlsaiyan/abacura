@@ -23,9 +23,8 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/migrate"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/storage"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/tui"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/version"
 )
-
-var version = "1.2.0"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -63,7 +62,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("abacura %s\n", version)
+		fmt.Printf("abacura %s\n", version.Version)
 		return
 	}
 
@@ -107,7 +106,7 @@ func main() {
 	}
 
 	if nullSes, ok := mgr.Session("null"); ok {
-		msg := fmt.Sprintf("Abacura Go v%s — press F9 (or type #setup) to manage sessions/AI, or #help for commands", version)
+		msg := fmt.Sprintf("Abacura Go v%s — press F9 (or type #setup) to manage sessions/AI, or #help for commands", version.Version)
 		if mcpSrv != nil {
 			msg += fmt.Sprintf("\n# Local MCP server listening on %s", mcpSrv.URL())
 		}
@@ -242,7 +241,7 @@ func runDaemon(args []string) {
 		defer func() { _ = mcpSrv.Close() }()
 	}
 
-	srv := daemon.NewServer(mgr, *sockPath, version, mcpURL)
+	srv := daemon.NewServer(mgr, *sockPath, version.Version, mcpURL)
 	if err := srv.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "abacura daemon: %v\n", err)
 		os.Exit(1)
@@ -250,14 +249,14 @@ func runDaemon(args []string) {
 	defer func() { _ = srv.Close() }()
 
 	if nullSes, ok := mgr.Session("null"); ok {
-		msg := fmt.Sprintf("Abacura Go Daemon v%s listening on %s", version, srv.SocketPath())
+		msg := fmt.Sprintf("Abacura Go Daemon v%s listening on %s", version.Version, srv.SocketPath())
 		if mcpURL != "" {
 			msg += fmt.Sprintf("\n# Local MCP server listening on %s", mcpURL)
 		}
 		nullSes.OutputClient(msg)
 	}
 
-	fmt.Fprintf(os.Stderr, "abacura daemon v%s (pid=%d) listening on %s\n", version, os.Getpid(), srv.SocketPath())
+	fmt.Fprintf(os.Stderr, "abacura daemon v%s (pid=%d) listening on %s\n", version.Version, os.Getpid(), srv.SocketPath())
 	if mcpURL != "" {
 		fmt.Fprintf(os.Stderr, "abacura daemon: MCP listening on %s\n", mcpURL)
 	}

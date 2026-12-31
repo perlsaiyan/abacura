@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/ai"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/version"
 )
 
 const ProtocolVersion = "2025-03-26"
@@ -150,7 +151,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 				},
 				"serverInfo": map[string]any{
 					"name":    "abacura-mcp",
-					"version": "2.0.0",
+					"version": version.Version,
 				},
 			},
 		}

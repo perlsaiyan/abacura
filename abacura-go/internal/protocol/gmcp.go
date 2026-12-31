@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/telnet"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/version"
 )
 
 // DefaultGMCPPackages are requested during Core.Supports.Set unless overridden by config.
@@ -53,7 +54,7 @@ func NewGMCPHandler(clientName, clientVersion string, packages []string, onMessa
 		clientName = "Abacura"
 	}
 	if clientVersion == "" {
-		clientVersion = "2.0.0"
+		clientVersion = version.Version
 	}
 	return &GMCPHandler{
 		clientName:    clientName,
