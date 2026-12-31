@@ -38,6 +38,19 @@ type Exit struct {
 	Metadata  map[string]any
 }
 
+// NormalizeDoorKeyword collapses a MUD-displayed door phrase (e.g. "wooden door" from
+// k5's fname_subunders("wooden_door")) to its single-token command keyword ("door").
+// k5's do_open/do_close parse with two_object_arguments (splitting on spaces), so
+// multi-word unquoted keywords break the direction argument; taking the last token
+// matches both underscore-joined keywords via isname and asymmetric reverse exits.
+func NormalizeDoorKeyword(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return "door"
+	}
+	return strings.ToLower(fields[len(fields)-1])
+}
+
 // EffectiveCommands returns the ordered MUD commands needed to traverse this exit.
 func (e Exit) EffectiveCommands() []string {
 	if e.Commands != "" {
@@ -53,10 +66,7 @@ func (e Exit) EffectiveCommands() []string {
 		}
 	}
 	if e.Closes || e.Door != "" {
-		door := e.Door
-		if door == "" {
-			door = "door"
-		}
+		door := NormalizeDoorKeyword(e.Door)
 		return []string{fmt.Sprintf("open %s %s", door, e.Direction), e.Direction}
 	}
 	switch e.Direction {
@@ -464,7 +474,7 @@ func (w *World) SetExit(vnum, direction, toVnum, door, commands string) bool {
 		ex.ToVnum = toVnum
 	}
 	if door != "" {
-		ex.Door = door
+		ex.Door = NormalizeDoorKeyword(door)
 		ex.Closes = true
 	}
 	if commands != "" {

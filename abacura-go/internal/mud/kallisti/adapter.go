@@ -774,7 +774,7 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 			if w == nil || len(m) < 5 {
 				return
 			}
-			kw := strings.TrimSpace(m[1])
+			kw := atlas.NormalizeDoorKeyword(m[1])
 			dir := strings.ToLower(strings.TrimSpace(m[2]))
 			if dir == "" && m[3] != "" {
 				dir = "up"

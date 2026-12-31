@@ -916,4 +916,28 @@ func TestDoorKeywordLearnedAndPersistedInAtlas(t *testing.T) {
 	if r5003.Exits["down"].Door != "crate" || !r5003.Exits["down"].Closes {
 		t.Fatalf("expected 5003 down door='crate' Closes=true, got %+v", r5003.Exits["down"])
 	}
+
+	// Verify multi-word door phrases (from k5 fname_subunders e.g. "wooden_door" -> "wooden door")
+	// normalize to single-word keywords so `open door east` doesn't split across two_object_arguments.
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "5004", "name": "Hallway", "area": "Keep", "terrain": "Inside",
+		"exits": map[string]any{"east": "C"},
+	})
+	woodLine := "The wooden door to the east seems to be closed."
+	if hits := api.triggers.Process(&automation.LineContext{Stripped: woodLine, Raw: woodLine}); hits == 0 {
+		t.Fatalf("expected trigger to match %q", woodLine)
+	}
+	r5004, _ := w.GetRoom("5004")
+	if r5004.Exits["east"].Door != "door" || !r5004.Exits["east"].Closes {
+		t.Fatalf("expected 5004 east door='door' Closes=true, got %+v", r5004.Exits["east"])
+	}
+	woodCmds := r5004.Exits["east"].EffectiveCommands()
+	if len(woodCmds) != 2 || woodCmds[0] != "open door east" || woodCmds[1] != "east" {
+		t.Fatalf("expected EffectiveCommands=['open door east', 'east'], got %v", woodCmds)
+	}
+	// Legacy multi-word Door stored in Atlas should also normalize cleanly in EffectiveCommands().
+	legacy := atlas.Exit{Direction: "north", Door: "Moonlit Gates", Closes: true}
+	if got := legacy.EffectiveCommands(); len(got) != 2 || got[0] != "open gates north" {
+		t.Fatalf("expected legacy multi-word door to normalize to 'open gates north', got %v", got)
+	}
 }
