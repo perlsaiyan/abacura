@@ -333,12 +333,32 @@ func (rt *Runtime) WatchDirs(dirs []string, onReload func(path string, err error
 	rt.mu.Unlock()
 
 	go func() {
-		// Debounce rapid editor write/rename bursts.
-		lastEvent := make(map[string]time.Time)
+		// Trailing-edge debounce rapid editor truncate+write/rename bursts so we never
+		// hot-reload an empty 0-byte file mid-write and drop the subsequent write event!
+		const debounceWindow = 150 * time.Millisecond
+		pending := make(map[string]*time.Timer)
+		ready := make(chan string, 32)
+		stopTimers := func() {
+			for k, t := range pending {
+				t.Stop()
+				delete(pending, k)
+			}
+		}
+		defer stopTimers()
+
 		for {
 			select {
 			case <-stop:
 				return
+			case canon := <-ready:
+				delete(pending, canon)
+				if _, statErr := os.Stat(canon); statErr != nil {
+					continue
+				}
+				err := rt.LoadFile(canon)
+				if onReload != nil {
+					onReload(canon, err)
+				}
 			case ev, ok := <-w.Events:
 				if !ok {
 					return
@@ -367,15 +387,16 @@ func (rt *Runtime) WatchDirs(dirs []string, onReload func(path string, err error
 						continue
 					}
 				}
-				now := time.Now()
-				if prev, ok := lastEvent[canon]; ok && now.Sub(prev) < 150*time.Millisecond {
-					continue
+				if prev, ok := pending[canon]; ok {
+					prev.Stop()
 				}
-				lastEvent[canon] = now
-				err = rt.LoadFile(canon)
-				if onReload != nil {
-					onReload(canon, err)
-				}
+				c := canon
+				pending[c] = time.AfterFunc(debounceWindow, func() {
+					select {
+					case ready <- c:
+					case <-stop:
+					}
+				})
 			case _, ok := <-w.Errors:
 				if !ok {
 					return
