@@ -766,6 +766,44 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 		},
 	})
 	_, _ = api.AddTrigger(&automation.Trigger{
+		Name:    "kallisti_learn_door_keyword",
+		Source:  "kallisti",
+		Pattern: `^The (.+?) (?:to the (north|south|east|west)|(above you)|(below you)) seems to be closed\.`,
+		Callback: func(_ *automation.LineContext, m []string) {
+			w := api.World()
+			if w == nil || len(m) < 5 {
+				return
+			}
+			kw := strings.TrimSpace(m[1])
+			dir := strings.ToLower(strings.TrimSpace(m[2]))
+			if dir == "" && m[3] != "" {
+				dir = "up"
+			} else if dir == "" && m[4] != "" {
+				dir = "down"
+			}
+			a.mu.RLock()
+			cur := a.state.RoomVnum
+			a.mu.RUnlock()
+			if cur == "" || dir == "" || kw == "" {
+				return
+			}
+			if r, ok := w.GetRoom(cur); ok {
+				if ex, okEx := r.Exits[dir]; !okEx || ex.Door != kw {
+					w.SetExit(cur, dir, "", kw, "")
+					if ex.ToVnum != "" {
+						if rev, okRev := reverseDir[dir]; okRev {
+							if nbr, hasNbr := w.GetRoom(ex.ToVnum); hasNbr {
+								if nbrEx, hasRev := nbr.Exits[rev]; hasRev && nbrEx.Door == "" {
+									w.SetExit(ex.ToVnum, rev, "", kw, "")
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+	})
+	_, _ = api.AddTrigger(&automation.Trigger{
 		Name:    "kallisti_menu_account_header",
 		Source:  "kallisti",
 		Pattern: `^\s*Account:\s+(\S+)`,
@@ -2477,6 +2515,7 @@ func (a *Adapter) upsertRoomFromStateLocked() {
 	type doorBackfill struct {
 		nbrVnum string
 		revDir  string
+		door    string
 	}
 	var backfills []doorBackfill
 	if len(a.state.RoomExits) > 0 {
@@ -2504,11 +2543,20 @@ func (a *Adapter) upsertRoomFromStateLocked() {
 			} else if toVal != "" && toVal != "?" {
 				ex.ToVnum = toVal
 				// If the destination room already exists with an unlinked reverse door exit (e.g. closed "C"/"L"),
-				// back-fill its ToVnum back to this room so the map and pathfinder stay connected!
+				// back-fill its ToVnum (and mirror any learned Door keyword) so the map and pathfinder stay connected!
 				if rev, okRev := reverseDir[dir]; okRev {
 					if nbr, hasNbr := w.GetRoom(toVal); hasNbr {
-						if nbrEx, hasRev := nbr.Exits[rev]; hasRev && nbrEx.ToVnum == "" {
-							backfills = append(backfills, doorBackfill{nbrVnum: toVal, revDir: rev})
+						if nbrEx, hasRev := nbr.Exits[rev]; hasRev {
+							if ex.Door == "" && nbrEx.Door != "" {
+								ex.Door = nbrEx.Door
+							}
+							if nbrEx.ToVnum == "" || (nbrEx.Door == "" && ex.Door != "") {
+								bfDoor := ""
+								if nbrEx.Door == "" && ex.Door != "" {
+									bfDoor = ex.Door
+								}
+								backfills = append(backfills, doorBackfill{nbrVnum: toVal, revDir: rev, door: bfDoor})
+							}
 						}
 					}
 				}
@@ -2518,7 +2566,7 @@ func (a *Adapter) upsertRoomFromStateLocked() {
 	}
 	w.UpsertRoom(existing)
 	for _, bf := range backfills {
-		w.SetExit(bf.nbrVnum, bf.revDir, a.state.RoomVnum, "", "")
+		w.SetExit(bf.nbrVnum, bf.revDir, a.state.RoomVnum, bf.door, "")
 	}
 }
 

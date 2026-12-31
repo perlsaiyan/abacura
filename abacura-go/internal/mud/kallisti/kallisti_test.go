@@ -862,3 +862,44 @@ func TestRenderLeftPanelMountDualGauge(t *testing.T) {
 			len([]rune(mtLine)), len([]rune(hpLine)), hpLine, mtLine)
 	}
 }
+
+func TestDoorKeywordLearnedAndPersistedInAtlas(t *testing.T) {
+	w := atlas.NewWorld("kallisti", nil)
+	defer w.Close()
+
+	api := &testSessionAPI{w: w, triggers: automation.NewTriggerManager()}
+	a := New()
+	a.InitSession(api)
+
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "5001", "name": "Gatehouse", "area": "Keep", "terrain": "City",
+		"exits": map[string]any{"west": "C"},
+	})
+	// Simulate server closed-door message triggering kallisti_learn_door_keyword
+	line := "The gate to the west seems to be closed."
+	if hits := api.triggers.Process(&automation.LineContext{Stripped: line, Raw: line}); hits == 0 {
+		t.Fatalf("expected kallisti_learn_door_keyword trigger to match %q", line)
+	}
+	r, ok := w.GetRoom("5001")
+	if !ok || r.Exits["west"].Door != "gate" || !r.Exits["west"].Closes {
+		t.Fatalf("expected west door='gate' Closes=true on 5001, got %+v", r.Exits["west"])
+	}
+
+	// Visiting the other side (5002 -> east=5001) should back-fill ToVnum AND propagate Door="gate" to 5002's east exit!
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "5002", "name": "Courtyard", "area": "Keep", "terrain": "City",
+		"exits": map[string]any{"east": "5001"},
+	})
+	r5001, _ := w.GetRoom("5001")
+	r5002, _ := w.GetRoom("5002")
+	if r5001.Exits["west"].ToVnum != "5002" || r5001.Exits["west"].Door != "gate" {
+		t.Fatalf("expected 5001 west -> 5002 door='gate', got %+v", r5001.Exits["west"])
+	}
+	if r5002.Exits["east"].Door != "gate" {
+		t.Fatalf("expected 5002 east to inherit door='gate', got %+v", r5002.Exits["east"])
+	}
+	cmds := r5001.Exits["west"].EffectiveCommands()
+	if len(cmds) != 2 || cmds[0] != "open gate west" || cmds[1] != "west" {
+		t.Fatalf("expected EffectiveCommands=['open gate west', 'west'], got %v", cmds)
+	}
+}

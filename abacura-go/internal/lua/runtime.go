@@ -1101,10 +1101,15 @@ func (rt *Runtime) registerAPI() {
 		tbl.RawSetString("peaceful", glua.LBool(r.Peaceful))
 		tbl.RawSetString("deathtrap", glua.LBool(r.Deathtrap))
 		exTbl := L.NewTable()
+		doorsTbl := L.NewTable()
 		for dir, ex := range r.Exits {
 			exTbl.RawSetString(dir, glua.LString(ex.ToVnum))
+			if ex.Door != "" {
+				doorsTbl.RawSetString(dir, glua.LString(ex.Door))
+			}
 		}
 		tbl.RawSetString("exits", exTbl)
+		tbl.RawSetString("doors", doorsTbl)
 		L.Push(tbl)
 		return 1
 	}))

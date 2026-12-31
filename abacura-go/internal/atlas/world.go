@@ -465,6 +465,7 @@ func (w *World) SetExit(vnum, direction, toVnum, door, commands string) bool {
 	}
 	if door != "" {
 		ex.Door = door
+		ex.Closes = true
 	}
 	if commands != "" {
 		ex.Commands = commands
