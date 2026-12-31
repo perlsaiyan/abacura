@@ -3,6 +3,7 @@ package tui
 import (
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -11,6 +12,21 @@ type wrappedEntry struct {
 	raw        string
 	wrapWidth  int
 	visualRows []string
+}
+
+// ScrollPos identifies a visual cell inside a ScrollView anchored to a logical
+// entry so active selections remain locked to the exact text even as new lines
+// arrive or the viewport scrolls.
+type ScrollPos struct {
+	Entry  int // index into entries
+	SubRow int // wrapped visual row within entries[Entry]
+	Col    int // 0-based visual cell column (inclusive start / exclusive end)
+}
+
+type visibleRow struct {
+	entryIdx int
+	subRow   int
+	raw      string
 }
 
 // ScrollView is an O(visible_height) ANSI-aware scrollable viewport.
@@ -28,6 +44,10 @@ type ScrollView struct {
 	searchErr     string
 	searchMatches []int // chronological entry indices matching searchRe
 	searchCursor  int   // index into searchMatches (-1 when none)
+
+	selActive bool
+	selAnchor ScrollPos
+	selFocus  ScrollPos
 }
 
 func NewScrollView(maxEntries int) *ScrollView {
@@ -92,6 +112,13 @@ func (sv *ScrollView) appendOne(raw string) {
 				sv.searchCursor = len(sv.searchMatches) - 1
 			}
 		}
+		if sv.selActive {
+			sv.selAnchor.Entry -= drop
+			sv.selFocus.Entry -= drop
+			if sv.selAnchor.Entry < 0 || sv.selFocus.Entry < 0 {
+				sv.ClearSelection()
+			}
+		}
 	}
 	if sv.searchRe != nil && sv.searchRe.MatchString(ansi.Strip(raw)) {
 		sv.searchMatches = append(sv.searchMatches, len(sv.entries)-1)
@@ -103,6 +130,7 @@ func (sv *ScrollView) appendOne(raw string) {
 
 func (sv *ScrollView) SetLines(lines []string) {
 	sv.entries = sv.entries[:0]
+	sv.ClearSelection()
 	for _, l := range lines {
 		sv.Append(l)
 	}
@@ -449,24 +477,15 @@ func fixDarkBlackANSI(raw string) string {
 	return b.String()
 }
 
-// View renders exactly sv.height rows in O(sv.height + sv.offsetFromEnd) time.
-func (sv *ScrollView) View() string {
-	if sv.width <= 0 || sv.height <= 0 {
-		return ""
+// visibleRows collects the exact visual rows currently displayed in the viewport
+// in top-to-bottom order.
+func (sv *ScrollView) visibleRows() []visibleRow {
+	if sv.width <= 0 || sv.height <= 0 || len(sv.entries) == 0 {
+		return nil
 	}
-	if len(sv.entries) == 0 {
-		return strings.Repeat("\n", sv.height-1)
-	}
-
-	// Collect rows backward from the end until we have skipped offsetFromEnd and gathered height rows.
 	need := sv.height
 	skip := sv.offsetFromEnd
-	collected := make([]string, 0, need)
-
-	activeMatchEntry := -1
-	if sv.searchRe != nil && sv.searchCursor >= 0 && sv.searchCursor < len(sv.searchMatches) {
-		activeMatchEntry = sv.searchMatches[sv.searchCursor]
-	}
+	collected := make([]visibleRow, 0, need)
 
 	for i := len(sv.entries) - 1; i >= 0 && len(collected) < need; i-- {
 		sv.ensureWrapped(&sv.entries[i])
@@ -478,21 +497,355 @@ func (sv *ScrollView) View() string {
 		end := len(rows) - skip
 		skip = 0
 		for j := end - 1; j >= 0 && len(collected) < need; j-- {
-			row := rows[j]
-			if sv.searchRe != nil {
-				row = highlightSearchRow(row, sv.searchRe, i == activeMatchEntry)
-			}
-			collected = append(collected, row)
+			collected = append(collected, visibleRow{
+				entryIdx: i,
+				subRow:   j,
+				raw:      rows[j],
+			})
 		}
 	}
 
-	// Reverse collected so oldest visible row is at top.
+	// Reverse so oldest visible row is at index 0 (top of viewport).
 	for i, j := 0, len(collected)-1; i < j; i, j = i+1, j-1 {
 		collected[i], collected[j] = collected[j], collected[i]
 	}
+	return collected
+}
 
-	// Pad top or bottom to fill exact viewport height (bottom-aligned when fewer lines than height?
-	// Top-aligned matches standard terminal/MUD behavior).
+func posLess(a, b ScrollPos) bool {
+	if a.Entry != b.Entry {
+		return a.Entry < b.Entry
+	}
+	if a.SubRow != b.SubRow {
+		return a.SubRow < b.SubRow
+	}
+	return a.Col < b.Col
+}
+
+func (sv *ScrollView) orderedSelection() (ScrollPos, ScrollPos) {
+	if posLess(sv.selFocus, sv.selAnchor) {
+		return sv.selFocus, sv.selAnchor
+	}
+	return sv.selAnchor, sv.selFocus
+}
+
+func (sv *ScrollView) posAt(col, row int) (ScrollPos, bool) {
+	rows := sv.visibleRows()
+	if len(rows) == 0 {
+		return ScrollPos{}, false
+	}
+	if row < 0 {
+		row = 0
+	}
+	if row >= len(rows) {
+		// Clicked/dragged into blank space below the last populated line: clamp to end of last row.
+		last := rows[len(rows)-1]
+		return ScrollPos{
+			Entry:  last.entryIdx,
+			SubRow: last.subRow,
+			Col:    ansi.StringWidth(last.raw),
+		}, true
+	}
+	vr := rows[row]
+	if col < 0 {
+		col = 0
+	}
+	rowW := ansi.StringWidth(vr.raw)
+	if col > rowW {
+		col = rowW
+	}
+	return ScrollPos{Entry: vr.entryIdx, SubRow: vr.subRow, Col: col}, true
+}
+
+// StartSelection begins a mouse drag text selection at viewport-local (col, row).
+func (sv *ScrollView) StartSelection(col, row int) bool {
+	pos, ok := sv.posAt(col, row)
+	if !ok {
+		sv.ClearSelection()
+		return false
+	}
+	sv.selActive = true
+	sv.selAnchor = pos
+	sv.selFocus = pos
+	return true
+}
+
+// UpdateSelection extends the active drag selection to viewport-local (col, row).
+func (sv *ScrollView) UpdateSelection(col, row int) {
+	if !sv.selActive {
+		return
+	}
+	pos, ok := sv.posAt(col, row)
+	if !ok {
+		return
+	}
+	sv.selFocus = pos
+}
+
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.' || r == ':' || r == '/'
+}
+
+// SelectWordAt selects the contiguous word under viewport-local (col, row) (for double-click).
+func (sv *ScrollView) SelectWordAt(col, row int) bool {
+	rows := sv.visibleRows()
+	if row < 0 || row >= len(rows) {
+		sv.ClearSelection()
+		return false
+	}
+	vr := rows[row]
+	plain := ansi.Strip(vr.raw)
+	if plain == "" {
+		sv.ClearSelection()
+		return false
+	}
+
+	type cellSpan struct {
+		r     rune
+		start int
+		end   int
+	}
+	var cells []cellSpan
+	cx := 0
+	for _, r := range plain {
+		w := ansi.StringWidth(string(r))
+		if w <= 0 {
+			w = 1
+		}
+		cells = append(cells, cellSpan{r: r, start: cx, end: cx + w})
+		cx += w
+	}
+	if len(cells) == 0 {
+		sv.ClearSelection()
+		return false
+	}
+
+	hit := len(cells) - 1
+	for i, c := range cells {
+		if col < c.end {
+			hit = i
+			break
+		}
+	}
+	targetWord := isWordRune(cells[hit].r)
+	l, r := hit, hit
+	for l > 0 && isWordRune(cells[l-1].r) == targetWord && (!unicode.IsSpace(cells[l-1].r) || unicode.IsSpace(cells[hit].r)) {
+		l--
+	}
+	for r+1 < len(cells) && isWordRune(cells[r+1].r) == targetWord && (!unicode.IsSpace(cells[r+1].r) || unicode.IsSpace(cells[hit].r)) {
+		r++
+	}
+	sv.selActive = true
+	sv.selAnchor = ScrollPos{Entry: vr.entryIdx, SubRow: vr.subRow, Col: cells[l].start}
+	sv.selFocus = ScrollPos{Entry: vr.entryIdx, SubRow: vr.subRow, Col: cells[r].end}
+	return sv.HasSelection()
+}
+
+// SelectLineAt selects the full logical unwrapped entry at viewport-local row (for triple-click).
+func (sv *ScrollView) SelectLineAt(row int) bool {
+	rows := sv.visibleRows()
+	if row < 0 || row >= len(rows) {
+		sv.ClearSelection()
+		return false
+	}
+	entryIdx := rows[row].entryIdx
+	if entryIdx < 0 || entryIdx >= len(sv.entries) {
+		sv.ClearSelection()
+		return false
+	}
+	sv.ensureWrapped(&sv.entries[entryIdx])
+	lastSub := len(sv.entries[entryIdx].visualRows) - 1
+	if lastSub < 0 {
+		sv.ClearSelection()
+		return false
+	}
+	lastW := ansi.StringWidth(sv.entries[entryIdx].visualRows[lastSub])
+	sv.selActive = true
+	sv.selAnchor = ScrollPos{Entry: entryIdx, SubRow: 0, Col: 0}
+	sv.selFocus = ScrollPos{Entry: entryIdx, SubRow: lastSub, Col: lastW}
+	return sv.HasSelection()
+}
+
+// ClearSelection dismisses any active mouse selection highlight.
+func (sv *ScrollView) ClearSelection() {
+	sv.selActive = false
+	sv.selAnchor = ScrollPos{}
+	sv.selFocus = ScrollPos{}
+}
+
+// HasSelection reports whether a non-empty text span is currently selected.
+func (sv *ScrollView) HasSelection() bool {
+	return sv.selActive && sv.selAnchor != sv.selFocus
+}
+
+// SelectedText returns the plain (ANSI-stripped) text inside the current selection.
+// Wrapped visual rows belonging to the same logical entry are seamlessly unwrapped,
+// while separate logical entries are joined with newlines and right-trimmed.
+func (sv *ScrollView) SelectedText() string {
+	if !sv.HasSelection() || len(sv.entries) == 0 {
+		return ""
+	}
+	start, end := sv.orderedSelection()
+	if start.Entry < 0 {
+		start.Entry = 0
+	}
+	if end.Entry >= len(sv.entries) {
+		end.Entry = len(sv.entries) - 1
+	}
+
+	var lines []string
+	for ei := start.Entry; ei <= end.Entry; ei++ {
+		sv.ensureWrapped(&sv.entries[ei])
+		vrows := sv.entries[ei].visualRows
+		if len(vrows) == 0 {
+			lines = append(lines, "")
+			continue
+		}
+		firstSub := 0
+		if ei == start.Entry {
+			firstSub = clampInt(start.SubRow, 0, len(vrows)-1)
+		}
+		lastSub := len(vrows) - 1
+		if ei == end.Entry {
+			lastSub = clampInt(end.SubRow, 0, len(vrows)-1)
+		}
+
+		plainRaw := ansi.Strip(sv.entries[ei].raw)
+		var entryBuf strings.Builder
+		for sr := firstSub; sr <= lastSub; sr++ {
+			rowPlain := ansi.Strip(vrows[sr])
+			rowW := ansi.StringWidth(rowPlain)
+			c0 := 0
+			c1 := rowW
+			if ei == start.Entry && sr == start.SubRow {
+				c0 = clampInt(start.Col, 0, rowW)
+			}
+			if ei == end.Entry && sr == end.SubRow {
+				c1 = clampInt(end.Col, 0, rowW)
+			}
+			if c1 < c0 {
+				c1 = c0
+			}
+			frag := ansi.Cut(rowPlain, c0, c1)
+			if sr > firstSub && entryBuf.Len() > 0 && frag != "" {
+				prev := entryBuf.String()
+				// Re-insert the single space stripped by word-wrapping when the original
+				// logical line had whitespace at this wrap boundary (preserving unbroken URLs/words).
+				if !strings.HasSuffix(prev, " ") && !strings.HasPrefix(frag, " ") {
+					probePrev := prev
+					if len(probePrev) > 24 {
+						probePrev = probePrev[len(probePrev)-24:]
+					}
+					probeFrag := frag
+					if len(probeFrag) > 24 {
+						probeFrag = probeFrag[:24]
+					}
+					if strings.Contains(plainRaw, probePrev+" "+probeFrag) {
+						entryBuf.WriteByte(' ')
+					}
+				}
+			}
+			entryBuf.WriteString(frag)
+		}
+		lines = append(lines, strings.TrimRight(entryBuf.String(), " "))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// highlightSelectionRow overlays a high-contrast pane-local selection highlight onto [c0, c1)
+// while preserving ANSI styling outside the selected span.
+func highlightSelectionRow(row string, c0, c1, viewWidth int, extendToEdge bool) string {
+	rowW := ansi.StringWidth(row)
+	if c0 < 0 {
+		c0 = 0
+	}
+	if extendToEdge {
+		c1 = max(rowW, viewWidth)
+	} else if c1 > rowW {
+		c1 = rowW
+	}
+	if c1 <= c0 {
+		return row
+	}
+	const selOpen = "\x1b[38;2;24;24;37;48;2;180;190;254m"
+	const selClose = "\x1b[0m"
+
+	prefix := ""
+	if c0 > 0 {
+		prefix = ansi.Cut(row, 0, min(c0, rowW))
+		if c0 > rowW {
+			prefix += strings.Repeat(" ", c0-rowW)
+		}
+	}
+	selText := ansi.Strip(ansi.Cut(row, min(c0, rowW), min(c1, rowW)))
+	if extendToEdge && c1 > rowW {
+		pad := c1 - max(c0, rowW)
+		if pad > 0 {
+			selText += strings.Repeat(" ", pad)
+		}
+	}
+	suffix := ""
+	if c1 < rowW {
+		suffix = ansi.Cut(row, c1, rowW)
+	}
+	return prefix + selOpen + selText + selClose + suffix
+}
+
+// View renders exactly sv.height rows in O(sv.height + sv.offsetFromEnd) time.
+func (sv *ScrollView) View() string {
+	if sv.width <= 0 || sv.height <= 0 {
+		return ""
+	}
+	if len(sv.entries) == 0 {
+		return strings.Repeat("\n", sv.height-1)
+	}
+
+	vrows := sv.visibleRows()
+	activeMatchEntry := -1
+	if sv.searchRe != nil && sv.searchCursor >= 0 && sv.searchCursor < len(sv.searchMatches) {
+		activeMatchEntry = sv.searchMatches[sv.searchCursor]
+	}
+
+	hasSel := sv.HasSelection()
+	var selStart, selEnd ScrollPos
+	if hasSel {
+		selStart, selEnd = sv.orderedSelection()
+	}
+
+	collected := make([]string, 0, sv.height)
+	for _, vr := range vrows {
+		row := vr.raw
+		if sv.searchRe != nil {
+			row = highlightSearchRow(row, sv.searchRe, vr.entryIdx == activeMatchEntry)
+		}
+		if hasSel {
+			rowStartPos := ScrollPos{Entry: vr.entryIdx, SubRow: vr.subRow, Col: 0}
+			rowEndPos := ScrollPos{Entry: vr.entryIdx, SubRow: vr.subRow, Col: max(sv.width, ansi.StringWidth(row)) + 1}
+			if !posLess(rowEndPos, selStart) && !posLess(selEnd, rowStartPos) {
+				c0 := 0
+				c1 := ansi.StringWidth(row)
+				extend := false
+				sameStart := vr.entryIdx == selStart.Entry && vr.subRow == selStart.SubRow
+				sameEnd := vr.entryIdx == selEnd.Entry && vr.subRow == selEnd.SubRow
+				if sameStart && sameEnd {
+					c0 = selStart.Col
+					c1 = selEnd.Col
+				} else if sameStart {
+					c0 = selStart.Col
+					extend = true
+				} else if sameEnd {
+					c0 = 0
+					c1 = selEnd.Col
+				} else {
+					c0 = 0
+					extend = true
+				}
+				row = highlightSelectionRow(row, c0, c1, sv.width, extend)
+			}
+		}
+		collected = append(collected, row)
+	}
+
 	for len(collected) < sv.height {
 		collected = append(collected, "")
 	}

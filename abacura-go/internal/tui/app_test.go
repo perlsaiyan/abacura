@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -677,5 +679,99 @@ func TestUpdateAvailableBadgeInTabBar(t *testing.T) {
 	bar := m.renderTabBar()
 	if !strings.Contains(bar, "v1.3.0 (#update)") {
 		t.Fatalf("expected update badge in tab bar, got %q", bar)
+	}
+}
+
+func TestPaneAwareMouseSelectionClampsToPaneAndCopiesClipboard(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		copied string
+	)
+	origClip := writeOSClipboard
+	writeOSClipboard = func(s string) error {
+		mu.Lock()
+		copied = s
+		mu.Unlock()
+		return nil
+	}
+	defer func() { writeOSClipboard = origClip }()
+
+	cfg := config.DefaultConfig()
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	m := NewAppModel(mgr)
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	sv := m.ensureView(m.activeSession)
+	sv.scroll.Append("local buffs = {")
+	sv.scroll.Append("  {name = \"Corpse Visage\"},")
+	sv.scroll.Append("  {name = \"Unholy Aura\"},")
+	sv.scroll.Append("}")
+
+	rect, ok := m.textPaneByName("center")
+	if !ok {
+		t.Fatalf("expected center text pane rect")
+	}
+
+	// Drag from row 0 col 0 of center pane across into the right sidebar (X = m.width - 2)!
+	// Selection MUST stay strictly clamped inside the center pane (zero sidebar bleed).
+	m.Update(tea.MouseClickMsg(tea.Mouse{X: rect.x, Y: rect.y, Button: tea.MouseLeft}))
+	if !m.selDragging || m.selPane != "center" {
+		t.Fatalf("expected center pane drag started, got dragging=%v pane=%q", m.selDragging, m.selPane)
+	}
+	m.Update(tea.MouseMotionMsg(tea.Mouse{X: m.width - 2, Y: rect.y + 3, Button: tea.MouseLeft}))
+	_, cmd := m.Update(tea.MouseReleaseMsg(tea.Mouse{X: m.width - 2, Y: rect.y + 3, Button: tea.MouseLeft}))
+	if m.selDragging {
+		t.Fatalf("expected selDragging cleared on mouse release")
+	}
+	if cmd == nil {
+		t.Fatalf("expected clipboard copy tea.Cmd on release")
+	}
+	// Execute returned batch commands synchronously (skipping the 3s toast timer tick).
+	if batch, ok := cmd().(tea.BatchMsg); ok {
+		for _, c := range batch {
+			if c != nil {
+				// Execute fast clipboard write & OSC 52 cmds (skip blocking timer by checking copied).
+				go func(fn tea.Cmd) { _ = fn() }(c)
+			}
+		}
+	}
+	// Wait briefly for the goroutine clipboard hook.
+	getCopied := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return copied
+	}
+	for i := 0; i < 50 && getCopied() == ""; i++ {
+		time.Sleep(5 * time.Millisecond)
+	}
+	want := "local buffs = {\n  {name = \"Corpse Visage\"},\n  {name = \"Unholy Aura\"},\n}"
+	if got := sv.scroll.SelectedText(); got != want {
+		t.Fatalf("SelectedText() = %q, want %q", got, want)
+	}
+	if gotCopied := getCopied(); gotCopied != want {
+		t.Fatalf("OS clipboard copied = %q, want %q", gotCopied, want)
+	}
+	if !strings.Contains(m.copyToast, "Copied 4 lines") {
+		t.Fatalf("expected copy toast in status bar, got %q", m.copyToast)
+	}
+	if !strings.Contains(m.renderStatusBar(), "Copied 4 lines") {
+		t.Fatalf("expected status bar to render copy toast, got %q", m.renderStatusBar())
+	}
+
+	// Ctrl+C while a selection is active MUST copy & clear selection instead of returning tea.Quit!
+	_, ctrlCCmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if ctrlCCmd == nil {
+		t.Fatalf("expected Ctrl+C with active selection to return copy cmd")
+	}
+	if sv.scroll.HasSelection() {
+		t.Fatalf("expected Ctrl+C to clear selection after copying")
+	}
+	// Verify it did NOT emit tea.QuitMsg.
+	if _, isQuit := ctrlCCmd().(tea.QuitMsg); isQuit {
+		t.Fatalf("Ctrl+C with active selection must NOT quit Abacura!")
 	}
 }

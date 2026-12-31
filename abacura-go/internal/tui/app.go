@@ -11,6 +11,7 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/atotto/clipboard"
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/ai"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
@@ -25,6 +26,21 @@ import (
 // updateCheckMsg delivers the async startup GitHub release check result to AppModel.
 type updateCheckMsg struct {
 	info *updater.ReleaseInfo
+}
+
+// copyToastClearMsg clears the transient clipboard copy confirmation in the status bar.
+type copyToastClearMsg struct {
+	seq uint64
+}
+
+// writeOSClipboard writes plain text to the local OS clipboard (swappable in tests).
+var writeOSClipboard = clipboard.WriteAll
+
+type textPaneRect struct {
+	name string // "center", "split", "comms"
+	sv   *ScrollView
+	x, y int
+	w, h int
 }
 
 // EngineMsg wraps an engine.UIEvent as a Bubble Tea message.
@@ -170,6 +186,16 @@ type AppModel struct {
 	aiInput     bool
 	searchMode  bool
 	searchInput textinput.Model
+
+	// Pane-aware mouse text selection & clipboard copy state.
+	selPane        string // "", "center", "split", "comms"
+	selDragging    bool
+	lastClickAt    time.Time
+	lastClickX     int
+	lastClickY     int
+	clickCount     int
+	copyToast      string
+	copyToastSeq   uint64
 
 	views      map[string]*sessionView
 	input      textinput.Model
@@ -373,6 +399,12 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case copyToastClearMsg:
+		if msg.seq == m.copyToastSeq {
+			m.copyToast = ""
+		}
+		return m, nil
+
 	case EngineMsg:
 		return m.handleEngineEvent(msg.Event)
 
@@ -442,6 +474,17 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.dragTarget != "" {
 			m.dragTarget = ""
 			m.saveLayout()
+			return m, nil
+		}
+		if m.selDragging {
+			m.selDragging = false
+			if r, ok := m.textPaneByName(m.selPane); ok && r.sv != nil {
+				if r.sv.HasSelection() {
+					return m, m.copySelectedText(r.sv.SelectedText())
+				}
+				r.sv.ClearSelection()
+			}
+			m.selPane = ""
 		}
 		return m, nil
 
@@ -544,26 +587,30 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 	}
 
 	// 5. Hit-test Comms bottom border, vertical sidebar borders & horizontal map resize handle.
-	if commsH := m.commsHeight(); commsH > 0 && absInt(mouse.Y-commsH) <= 1 {
+	if commsH := m.commsHeight(); commsH > 0 && (mouse.Y == commsH || mouse.Y == commsH+1) {
+		m.clearAllSelections()
 		m.dragTarget = "comms"
 		return m, nil
 	}
 	if leftW > 0 && absInt(mouse.X-(leftW-1)) <= 1 {
+		m.clearAllSelections()
 		m.dragTarget = "left"
 		return m, nil
 	}
 	if rightW > 0 {
 		rightEdge := leftW + centerW
 		if absInt(mouse.X-rightEdge) <= 1 {
+			m.clearAllSelections()
 			m.dragTarget = "right"
 			return m, nil
 		}
 		if mouse.X > rightEdge && mouse.X < rightEdge+rightW-1 {
 			commsH := m.commsHeight()
-			bodyH := max(5, m.height-1-commsH-m.confirmHeight()-1-2)
+			bodyH := max(5, m.height-1-commsH-m.confirmHeight()-m.searchHeight()-1-2)
 			mapH := m.effectiveMapHeight(bodyH)
 			dividerY := 1 + commsH + 2 + mapH
 			if absInt(mouse.Y-dividerY) <= 1 {
+				m.clearAllSelections()
 				m.dragTarget = "map"
 				return m, nil
 			}
@@ -572,11 +619,211 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 	if aiW > 0 {
 		aiEdge := leftW + centerW + rightW
 		if absInt(mouse.X-aiEdge) <= 1 {
+			m.clearAllSelections()
 			m.dragTarget = "ai"
 			return m, nil
 		}
 	}
+
+	// 6. Pane-aware text selection inside center output, split pane, or Comms bar!
+	// Left-click & drag highlights strictly within that pane (never bleeding into sidebars)
+	// and auto-copies to the system clipboard (OS clipboard + OSC 52) on release.
+	if r, ok := m.textPaneAt(mouse.X, mouse.Y); ok && r.sv != nil {
+		if m.aiInput {
+			m.setAIInputMode(false)
+		}
+		m.clearSelectionsExcept(r.name)
+		relX := mouse.X - r.x
+		relY := mouse.Y - r.y
+
+		now := time.Now()
+		if !m.lastClickAt.IsZero() && now.Sub(m.lastClickAt) <= 400*time.Millisecond &&
+			absInt(mouse.X-m.lastClickX) <= 1 && absInt(mouse.Y-m.lastClickY) <= 1 {
+			m.clickCount++
+		} else {
+			m.clickCount = 1
+		}
+		m.lastClickAt = now
+		m.lastClickX = mouse.X
+		m.lastClickY = mouse.Y
+
+		if m.clickCount == 2 {
+			m.selDragging = false
+			m.selPane = r.name
+			if r.sv.SelectWordAt(relX, relY) {
+				return m, m.copySelectedText(r.sv.SelectedText())
+			}
+			return m, nil
+		}
+		if m.clickCount >= 3 {
+			m.clickCount = 0
+			m.selDragging = false
+			m.selPane = r.name
+			if r.sv.SelectLineAt(relY) {
+				return m, m.copySelectedText(r.sv.SelectedText())
+			}
+			return m, nil
+		}
+
+		if r.sv.StartSelection(relX, relY) {
+			m.selPane = r.name
+			m.selDragging = true
+		} else {
+			m.selPane = ""
+			m.selDragging = false
+		}
+		return m, nil
+	}
+
+	m.clearAllSelections()
 	return m, nil
+}
+
+func (m *AppModel) textPaneRects() []textPaneRect {
+	if m.width <= 0 || m.height <= 0 || m.showBigMap || m.settingsModal != nil {
+		return nil
+	}
+	leftW, rightW, aiW := m.sidebarWidths()
+	centerW := max(20, m.width-leftW-rightW-aiW)
+	commsH := m.commsHeight()
+	confirmH := m.confirmHeight()
+	searchH := m.searchHeight()
+	bodyH := max(5, m.height-1-commsH-confirmH-searchH-1-2)
+	bodyY := 1 + commsH
+
+	var out []textPaneRect
+	activeSV := m.ensureView(m.activeSession)
+
+	if commsH > 0 && activeSV != nil {
+		out = append(out, textPaneRect{
+			name: "comms",
+			sv:   activeSV.commsScroll,
+			x:    2,
+			y:    3,
+			w:    max(10, m.width-4),
+			h:    max(1, commsH-3),
+		})
+	}
+
+	if m.splitMode && m.secondarySession != "" && m.secondarySession != m.activeSession {
+		w1 := centerW / 2
+		w2 := centerW - w1
+		sv1 := m.ensureView(m.activeSession)
+		sv2 := m.ensureView(m.secondarySession)
+		out = append(out,
+			textPaneRect{
+				name: "center",
+				sv:   sv1.scroll,
+				x:    leftW + 1,
+				y:    bodyY + 2,
+				w:    max(10, w1-2),
+				h:    max(1, bodyH-3),
+			},
+			textPaneRect{
+				name: "split",
+				sv:   sv2.scroll,
+				x:    leftW + w1 + 1,
+				y:    bodyY + 2,
+				w:    max(10, w2-2),
+				h:    max(1, bodyH-3),
+			},
+		)
+	} else if activeSV != nil {
+		out = append(out, textPaneRect{
+			name: "center",
+			sv:   activeSV.scroll,
+			x:    leftW + 1,
+			y:    bodyY + 1,
+			w:    max(10, centerW-2),
+			h:    max(1, bodyH-2),
+		})
+	}
+	return out
+}
+
+func (m *AppModel) textPaneAt(x, y int) (textPaneRect, bool) {
+	for _, r := range m.textPaneRects() {
+		if x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h {
+			return r, true
+		}
+	}
+	return textPaneRect{}, false
+}
+
+func (m *AppModel) textPaneByName(name string) (textPaneRect, bool) {
+	if name == "" {
+		return textPaneRect{}, false
+	}
+	for _, r := range m.textPaneRects() {
+		if r.name == name {
+			return r, true
+		}
+	}
+	return textPaneRect{}, false
+}
+
+func (m *AppModel) clearAllSelections() {
+	m.selDragging = false
+	m.selPane = ""
+	for _, sv := range m.views {
+		if sv != nil {
+			sv.scroll.ClearSelection()
+			sv.commsScroll.ClearSelection()
+		}
+	}
+}
+
+func (m *AppModel) clearSelectionsExcept(keepPane string) {
+	keepRect, hasKeep := m.textPaneByName(keepPane)
+	for _, sv := range m.views {
+		if sv == nil {
+			continue
+		}
+		if !hasKeep || sv.scroll != keepRect.sv {
+			sv.scroll.ClearSelection()
+		}
+		if !hasKeep || sv.commsScroll != keepRect.sv {
+			sv.commsScroll.ClearSelection()
+		}
+	}
+}
+
+func (m *AppModel) activeSelectedText() string {
+	if r, ok := m.textPaneByName(m.selPane); ok && r.sv != nil && r.sv.HasSelection() {
+		return r.sv.SelectedText()
+	}
+	for _, r := range m.textPaneRects() {
+		if r.sv != nil && r.sv.HasSelection() {
+			return r.sv.SelectedText()
+		}
+	}
+	return ""
+}
+
+func (m *AppModel) copySelectedText(text string) tea.Cmd {
+	if text == "" {
+		return nil
+	}
+	lineCount := strings.Count(text, "\n") + 1
+	charCount := len([]rune(text))
+	if lineCount == 1 {
+		m.copyToast = fmt.Sprintf("✓ Copied %d chars", charCount)
+	} else {
+		m.copyToast = fmt.Sprintf("✓ Copied %d lines (%d chars)", lineCount, charCount)
+	}
+	m.copyToastSeq++
+	seq := m.copyToastSeq
+
+	return tea.Batch(
+		tea.SetClipboard(text),
+		func() tea.Msg {
+			_ = writeOSClipboard(text)
+			return nil
+		},
+		tea.Tick(3*time.Second, func(time.Time) tea.Msg {
+			return copyToastClearMsg{seq: seq}
+		}),
+	)
 }
 
 func (m *AppModel) handleMapRoomClick(mapW, mapH, relCol, relRow int, autoGo, fromBigMap bool) (tea.Model, tea.Cmd) {
@@ -631,10 +878,23 @@ func (m *AppModel) setAIInputMode(on bool) {
 }
 
 func (m *AppModel) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd) {
+	mouse := msg.Mouse()
+	if m.selDragging {
+		if r, ok := m.textPaneByName(m.selPane); ok && r.sv != nil {
+			if mouse.Y < r.y {
+				r.sv.ScrollUp(1)
+			} else if mouse.Y >= r.y+r.h {
+				r.sv.ScrollDown(1)
+			}
+			relX := clampInt(mouse.X-r.x, 0, r.w)
+			relY := clampInt(mouse.Y-r.y, 0, max(0, r.h-1))
+			r.sv.UpdateSelection(relX, relY)
+		}
+		return m, nil
+	}
 	if m.dragTarget == "" {
 		return m, nil
 	}
-	mouse := msg.Mouse()
 	const minSidebar = 14
 	const maxSidebar = 60
 
@@ -849,6 +1109,10 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.setAIInputMode(false)
 		return m, nil
 	}
+	if key == "esc" && m.activeSelectedText() != "" {
+		m.clearAllSelections()
+		return m, nil
+	}
 
 	// Interactive Ctrl+F scrollback search mode!
 	if m.searchMode {
@@ -913,6 +1177,11 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case "ctrl+c":
+		if sel := m.activeSelectedText(); sel != "" {
+			cmd := m.copySelectedText(sel)
+			m.clearAllSelections()
+			return m, cmd
+		}
 		if m.input.Value() != "" {
 			m.input.Reset()
 			return m, nil
@@ -1857,6 +2126,9 @@ func (m *AppModel) renderStatusBar() string {
 	if m.backend.IsRemote() {
 		modeTag = " [DAEMON]"
 		right = "Ctrl+Q:Detach  Alt+1..9:Tab  #help"
+	}
+	if m.copyToast != "" {
+		right = m.styles.Connected.Render(m.copyToast)
 	}
 	left := fmt.Sprintf("Session: %s [%s]%s | AI:%s | Lines: %d | Scroll: %d%%",
 		m.activeSession, conn, modeTag, aiMode, sv.scroll.LineCount(), sv.scroll.ScrollPercent())

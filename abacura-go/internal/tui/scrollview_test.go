@@ -102,3 +102,66 @@ func TestScrollViewSearchSubstringRegexAndNavigation(t *testing.T) {
 		t.Fatalf("expected cleared search status, got (%d, %d)", cur, tot)
 	}
 }
+
+func TestScrollViewSelectionMultiLineWrappedWordAndLine(t *testing.T) {
+	sv := NewScrollView(100)
+	sv.SetSize(30, 10)
+	sv.Append("\x1b[32mlocal buffs = {\x1b[0m")
+	sv.Append("  {name = \"Unholy Aura\", check = true},")
+	sv.Append("}")
+
+	// 1. Multi-line drag from row 0 col 6 ("buffs = {") through row 3 col 1 ("}") —
+	// row 1 wraps into rows 1 & 2 at width 30, and SelectedText() must seamlessly unwrap it!
+	if !sv.StartSelection(6, 0) {
+		t.Fatalf("StartSelection returned false")
+	}
+	sv.UpdateSelection(1, 3)
+	if !sv.HasSelection() {
+		t.Fatalf("expected active selection")
+	}
+	got := sv.SelectedText()
+	want := "buffs = {\n  {name = \"Unholy Aura\", check = true},\n}"
+	if got != want {
+		t.Fatalf("SelectedText() = %q, want %q", got, want)
+	}
+
+	// Verify rendered View() injects selection ANSI highlight without corrupting lines.
+	view := sv.View()
+	if !strings.Contains(view, "\x1b[38;2;24;24;37;48;2;180;190;254m") {
+		t.Fatalf("expected selection highlight ANSI in View(), got:\n%s", view)
+	}
+
+	// 2. Selection stays anchored to the exact text even when new lines arrive!
+	sv.Append("new combat line")
+	if gotAfter := sv.SelectedText(); gotAfter != want {
+		t.Fatalf("selection shifted after Append: got %q, want %q", gotAfter, want)
+	}
+
+	// 3. Reverse drag (bottom-to-top, right-to-left) works identically.
+	sv.StartSelection(11, 0)
+	sv.UpdateSelection(6, 0)
+	if gotRev := sv.SelectedText(); gotRev != "buffs" {
+		t.Fatalf("reverse drag SelectedText() = %q, want %q", gotRev, "buffs")
+	}
+
+	// 4. Double-click selects word cleanly.
+	if !sv.SelectWordAt(8, 0) {
+		t.Fatalf("SelectWordAt returned false")
+	}
+	if gotWord := sv.SelectedText(); gotWord != "buffs" {
+		t.Fatalf("SelectWordAt = %q, want %q", gotWord, "buffs")
+	}
+
+	// 5. Triple-click selects the entire unwrapped logical line!
+	if !sv.SelectLineAt(1) {
+		t.Fatalf("SelectLineAt returned false")
+	}
+	if gotLine := sv.SelectedText(); gotLine != "  {name = \"Unholy Aura\", check = true}," {
+		t.Fatalf("SelectLineAt = %q, want full unwrapped line", gotLine)
+	}
+
+	sv.ClearSelection()
+	if sv.HasSelection() || sv.SelectedText() != "" {
+		t.Fatalf("expected selection cleared")
+	}
+}
