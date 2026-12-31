@@ -2,6 +2,15 @@
 
 All notable changes to Abacura Go are documented in this file.
 
+## [1.2.3] - 2026-12-31
+
+### Added
+- **Pane-Aware Mouse Text Selection & Clipboard Copy** (`ceda833`):
+  - Left-click and drag inside the center output pane, split pane (`F6`), or Comms bar (`F4`) to highlight and select text strictly within that pane — never bleeding into sidebars, AI drawer, or box borders (no Shift/Alt needed).
+  - Auto-copies on mouse release to both the local OS clipboard (Windows / macOS / Linux) and terminal clipboard via OSC 52 (SSH / tmux / modern terminals), with a status-bar confirmation (`✓ Copied N lines (M chars)`).
+  - Double-click selects & copies a word; triple-click selects & copies the full unwrapped logical line.
+  - Seamlessly unwraps soft-wrapped lines back into logical lines, keeps selections anchored when new MUD output arrives, auto-scrolls when dragging past the top/bottom pane edge, and makes `Ctrl+C` copy & clear active selections instead of quitting (`Esc` also clears selection).
+
 ## [1.2.2] - 2026-12-31
 
 ### Added
