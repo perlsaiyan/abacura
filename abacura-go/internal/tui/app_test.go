@@ -18,6 +18,7 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/engine"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/storage"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/updater"
 )
 
 func TestAppModelTypingAndLayoutFit(t *testing.T) {
@@ -645,5 +646,36 @@ func TestAntiScrollPaddingBlocksHardScroll(t *testing.T) {
 		if match := reHardScroll.FindString(diff); match != "" {
 			t.Fatalf("no-left center scroll +%d emitted hardware scroll sequence %q", n, match)
 		}
+	}
+}
+
+func TestUpdateAvailableBadgeInTabBar(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.FilePath = filepath.Join(dir, "config.toml")
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	m := NewAppModel(mgr)
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 36})
+
+	if strings.Contains(m.renderTabBar(), "#update") {
+		t.Fatalf("did not expect update badge before updateCheckMsg")
+	}
+
+	m.Update(updateCheckMsg{info: &updater.ReleaseInfo{
+		CurrentVersion: "1.2.0",
+		LatestVersion:  "1.3.0",
+		TagName:        "v1.3.0",
+		HTMLURL:        "https://github.com/perlsaiyan/abacura/releases/tag/v1.3.0",
+		Available:      true,
+	}})
+
+	bar := m.renderTabBar()
+	if !strings.Contains(bar, "v1.3.0 (#update)") {
+		t.Fatalf("expected update badge in tab bar, got %q", bar)
 	}
 }

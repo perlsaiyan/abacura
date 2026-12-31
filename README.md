@@ -90,6 +90,7 @@ go test -race ./...
 | `--mcp` | Enable the local Streamable HTTP MCP server |
 | `--mcp-addr <host:port>` | Override MCP bind address (default `127.0.0.1:7331`) |
 | `--version` | Print version and exit |
+| `abacura update [--check]` | Check for or self-update Abacura to the latest GitHub Release (SHA-256 verified, Windows/Linux/macOS) |
 | `abacura import ...` | Import legacy Python Abacura SQLite maps/data into Go Atlas |
 | `abacura mcp-bridge` | Stdio-to-HTTP MCP bridge for stdio-only MCP clients |
 
@@ -116,6 +117,7 @@ Secrets (MUD passwords, LLM API keys) can be stored in `~/.config/abacura/.env` 
 | `#connect <name>` | Connect a configured session |
 | `#switch [<char>\|list\|menu]` | In-session Kallisti account character switcher |
 | `#perf [lua\|queues\|tui\|mud\|reset]` | Show client vs MUD latency, queue wait, Lua & TUI render timings |
+| `#update [check\|install]` | Check for or install the latest Abacura release in-place (SHA-256 verified) |
 | `#wildloc` / `#wildgoto <E> <N>\|outpost\|cr\|stop` | Share Wilderness coordinates & A* route avoiding impassable terrain |
 | `#ai mode <read-only\|confirm\|autonomous>` | Change live AI / MCP autonomy policy for the current session |
 | `#help` | List all built-in and Lua-registered commands |

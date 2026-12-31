@@ -23,10 +23,13 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/migrate"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/storage"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/tui"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/updater"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/version"
 )
 
 func main() {
+	updater.CleanupOldBinary()
+
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "daemon":
@@ -40,6 +43,9 @@ func main() {
 			return
 		case "stop":
 			runStop(os.Args[2:])
+			return
+		case "update":
+			runUpdate(os.Args[2:])
 			return
 		case "import":
 			runImport(os.Args[2:])
@@ -581,4 +587,40 @@ func startPprof(addr, prefix string) func() {
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 	}
+}
+
+func runUpdate(args []string) {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	checkOnly := fs.Bool("check", false, "Check for updates without installing")
+	force := fs.Bool("force", false, "Reinstall latest release even if already on the same version")
+	_ = fs.Parse(args)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	c := updater.DefaultClient()
+	fmt.Printf("Checking GitHub Releases for Abacura (current: v%s)...\n", version.Version)
+	info, err := c.Check(ctx, version.Version)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "abacura update: %v\n", err)
+		os.Exit(1)
+	}
+	if !info.Available && !*force {
+		fmt.Printf("Abacura is up to date (v%s; latest release: %s).\n", info.CurrentVersion, info.TagName)
+		return
+	}
+	if *checkOnly {
+		fmt.Printf("Update available: %s (you have v%s)\nDownload: %s\nRun `abacura update` to install.\n",
+			info.TagName, info.CurrentVersion, info.HTMLURL)
+		return
+	}
+
+	exePath, err := c.Apply(ctx, info, func(msg string) {
+		fmt.Println(msg)
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "abacura update: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Successfully updated %s to %s! Restart Abacura to use the new version.\n", exePath, info.TagName)
 }

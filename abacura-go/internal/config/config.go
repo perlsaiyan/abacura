@@ -62,6 +62,15 @@ type GlobalConfig struct {
 	ScrollbackLines  int      `toml:"scrollback_lines"`
 	GraphicsProtocol string   `toml:"graphics_protocol"` // auto, kitty, sixel, halfblock, none
 	Theme            string   `toml:"theme"`
+	CheckUpdates     *bool    `toml:"check_updates,omitempty"`
+}
+
+// CheckUpdatesEnabled reports whether automatic startup GitHub release checks are enabled (default true).
+func (g GlobalConfig) CheckUpdatesEnabled() bool {
+	if g.CheckUpdates == nil {
+		return true
+	}
+	return *g.CheckUpdates
 }
 
 // AIConfig configures LLM providers and routing (used in Phase 3, stored cleanly from Day 1).

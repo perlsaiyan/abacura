@@ -25,6 +25,7 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/sound"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/storage"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/telnet"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/updater"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/version"
 )
 
@@ -2222,6 +2223,53 @@ func (s *Session) registerBuiltinCommands() {
 				return nil
 			}
 			s.OutputClient(s.Manager.Perf.FormatReport(s.Name, sub))
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "update",
+		Description: "Check for or install Abacura updates from GitHub Releases: #update [check|install]",
+		Handler: func(args string) error {
+			sub := strings.ToLower(strings.TrimSpace(args))
+			install := sub == "install" || sub == "now" || sub == "apply"
+			if sub != "" && sub != "check" && sub != "status" && !install {
+				s.OutputClient("# Usage: #update [check|install]")
+				return nil
+			}
+			s.OutputClient(fmt.Sprintf("# [update] Checking GitHub Releases (current: v%s)...", version.Version))
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+				c := updater.DefaultClient()
+				info, err := c.Check(ctx, version.Version)
+				if err != nil {
+					s.OutputClient(fmt.Sprintf("# [update] Check failed: %v", err))
+					return
+				}
+				if !info.Available {
+					s.OutputClient(fmt.Sprintf("# [update] You are up to date (v%s; latest release: %s).", info.CurrentVersion, info.TagName))
+					return
+				}
+				if !install {
+					if info.AssetURL != "" {
+						s.OutputClient(fmt.Sprintf("# [update] New version %s available (you have v%s)! Run `#update install` to download & install (%s), or visit %s",
+							info.TagName, info.CurrentVersion, info.AssetName, info.HTMLURL))
+					} else {
+						s.OutputClient(fmt.Sprintf("# [update] New version %s available (you have v%s)! Download at %s",
+							info.TagName, info.CurrentVersion, info.HTMLURL))
+					}
+					return
+				}
+				exePath, err := c.Apply(ctx, info, func(msg string) {
+					s.OutputClient("# [update] " + msg)
+				})
+				if err != nil {
+					s.OutputClient(fmt.Sprintf("# [update] Install failed: %v", err))
+					return
+				}
+				s.OutputClient(fmt.Sprintf("# [update] Updated %s to %s! Restart Abacura to launch the new version.", exePath, info.TagName))
+			}()
 			return nil
 		},
 	})

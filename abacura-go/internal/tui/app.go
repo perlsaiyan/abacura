@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -17,7 +18,14 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/engine"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/tui/graphics"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/updater"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/version"
 )
+
+// updateCheckMsg delivers the async startup GitHub release check result to AppModel.
+type updateCheckMsg struct {
+	info *updater.ReleaseInfo
+}
 
 // EngineMsg wraps an engine.UIEvent as a Bubble Tea message.
 type EngineMsg struct {
@@ -165,6 +173,9 @@ type AppModel struct {
 
 	views      map[string]*sessionView
 	input      textinput.Model
+
+	// Non-nil when a newer GitHub Release was detected on startup.
+	updateAvailable *updater.ReleaseInfo
 }
 
 // NewAppModel constructs the root TUI model bound to an in-process engine Manager.
@@ -323,7 +334,23 @@ func (m *AppModel) ensureView(name string) *sessionView {
 }
 
 func (m *AppModel) Init() tea.Cmd {
+	cfg := m.backend.Config()
+	if (cfg == nil || cfg.Global.CheckUpdatesEnabled()) && !updater.UpdateCheckDisabled() {
+		return tea.Batch(textinput.Blink, checkUpdateCmd())
+	}
 	return textinput.Blink
+}
+
+func checkUpdateCmd() tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		info, err := updater.DefaultClient().Check(ctx, version.Version)
+		if err != nil || info == nil || !info.Available {
+			return updateCheckMsg{}
+		}
+		return updateCheckMsg{info: info}
+	}
 }
 
 func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -333,6 +360,17 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		m.backend.Resize(uint16(max(20, msg.Width)), uint16(max(10, msg.Height)))
 		m.relayout()
+		return m, nil
+
+	case updateCheckMsg:
+		if msg.info != nil && msg.info.Available {
+			m.updateAvailable = msg.info
+			sv := m.ensureView(m.activeSession)
+			if !sv.vitals.InCombat {
+				sv.scroll.Append(fmt.Sprintf("# [update] Abacura %s is available (you have v%s) — run `#update install` to upgrade, or visit %s",
+					msg.info.TagName, msg.info.CurrentVersion, msg.info.HTMLURL))
+			}
+		}
 		return m, nil
 
 	case EngineMsg:
@@ -1530,7 +1568,11 @@ func (m *AppModel) renderTabBar() string {
 	if actSV := m.views[m.activeSession]; actSV != nil && !m.showComms && actSV.unreadComms > 0 {
 		commsHint = m.styles.TabBadge.Render(fmt.Sprintf("F4:Comms(+%d)", actSV.unreadComms))
 	}
-	rightHints := m.styles.Muted.Render(" F2:L F3:R ") + commsHint + m.styles.Muted.Render(" F5:AI F6:Split F8:Map F9:Setup ")
+	updateBadge := ""
+	if m.updateAvailable != nil && m.updateAvailable.Available {
+		updateBadge = " " + m.styles.TabBadge.Render(fmt.Sprintf("⬆ %s (#update)", m.updateAvailable.TagName))
+	}
+	rightHints := updateBadge + m.styles.Muted.Render(" F2:L F3:R ") + commsHint + m.styles.Muted.Render(" F5:AI F6:Split F8:Map F9:Setup ")
 	left := strings.Join(tabs, " ")
 	leftW := lipgloss.Width(left)
 	rightW := lipgloss.Width(rightHints)
