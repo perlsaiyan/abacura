@@ -2,6 +2,12 @@
 
 All notable changes to Abacura Go are documented in this file.
 
+## [1.2.1] - 2026-12-31
+
+### Added
+- **Built-in Self-Updater & On-Screen Update Badge** (`de32063`): Added automatic startup GitHub Releases checking (`check_updates = true` by default; opt out via `config.toml` or `ABACURA_NO_UPDATE_CHECK=1`), an on-screen `⬆ vX.Y.Z (#update)` badge in the top tab bar, `#update [check|install]` inside the client, and `abacura update [--check]` from the CLI — with cryptographic SHA-256 verification against `SHA256SUMS.txt` and Windows-safe `.exe.old` atomic binary replacement.
+- **Centralized Release Version** (`6d984d2`): Unified CLI, daemon, GMCP `Core.Hello`, and MCP `serverInfo` version reporting under `internal/version`.
+
 ## [1.2.0] - 2026-12-31
 
 ### Added
