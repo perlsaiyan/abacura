@@ -6,7 +6,7 @@
 
 **Abacura** (named after *Farancia abacura*, the mud snake) is a modern, high-performance terminal MUD client built in **Go** ([`abacura-go/`](abacura-go/)).
 
-> **Note on Legacy Python Version:** The original Python / Textual implementation in `abacura-core/` and `abacura-kallisti/` is now **legacy** and preserved for reference only. All active development, features, TUI improvements, Lua scripting, and AI / MCP agent integration live in **`abacura-go/`**.
+> **Note on Legacy Python Version:** The original Python / Textual implementation (`abacura-core` and `abacura-kallisti`) has been retired and removed from `main`. If you need the older Python version for any reason, check out the [`legacy-python`](../../tree/legacy-python) tag (`git checkout legacy-python`, commit `66f93e5`). All active development lives in **`abacura-go/`**.
 
 ---
 
@@ -210,7 +210,13 @@ For detailed Go architecture notes and additional configuration examples, see [`
 
 ## Legacy Python Client
 
-The legacy Python/Textual client remains in [`abacura-core/`](abacura-core/) and [`abacura-kallisti/`](abacura-kallisti/) for historical reference and data migration (`abacura import`). New users should build and run **`abacura-go/`**.
+The original Python / Textual client (`abacura-core` and `abacura-kallisti`) has been retired and removed from `main`. If you need it for historical reference or legacy tooling, check out the preserved tag:
+
+```bash
+git checkout legacy-python   # last commit containing the Python code (66f93e5)
+```
+
+Existing legacy SQLite maps can still be migrated directly into Go Atlas using `abacura import`. New users should build and run **`abacura-go/`**.
 
 ## License
 
