@@ -2,6 +2,22 @@
 
 All notable changes to Abacura Go are documented in this file.
 
+## [1.2.0] - 2026-12-31
+
+### Added
+- **Official Abacura Iconography, Banner & Linux Desktop Integration** (`66f93e5`, `e32c448`): Added the *Farancia abacura* mud snake app icon bundle in `assets/icons/` (transparent PNGs `16×16` through `1024×1024`, Windows multi-res `.ico`, macOS Retina `.icns`, and `512×512` Discord/web avatar), a `1280×640` README/social preview banner (`assets/abacura-banner.png`), and a Linux `.desktop` entry + installer (`abacura-go/scripts/install-desktop.sh`).
+- **Single-Line Dual Mount (`MT`) Gauge** (`6e28fee`): Renders both Mount HP (left, HP severity gradient) and Mount SP (right, SP amber gradient) on a single flush-aligned sidebar line.
+- **Atlas Door Keyword Auto-Learning & Normalization** (`2eaa970`, `e18dea3`, `36d2f40`): Automatically learns door keywords from closed-door messages (including `above`/`below` → `up`/`down`), normalizes multi-word phrases (e.g. `wooden door` → `door`), mirrors them to reverse exits in SQLite Atlas, and exposes `atlas.room(vnum).doors` to Lua.
+- **Lua `queue.size([lane])` Filter** (`281e678`): Added optional lane filtering (including `"active"` for non-`nco`/non-`move` queues) so combat casters aren't blocked by paused travel/out-of-combat tasks.
+- **Meta Widget Permanent Pool Scoring** (`8f85cd7`): Includes permanent CON/WIS/INT/DEX pool bonuses when scoring Meta widget stat XP/Hero efficiency.
+
+### Changed
+- **Retired Legacy Python Client** (`a67f87f`): Preserved the final Python/Textual implementation at tag `legacy-python` (`66f93e5`) and removed `abacura-core/` and `abacura-kallisti/` from `main`.
+
+### Fixed
+- **Lua Hot-Reload Empty-File Race** (`12441cf`): Switched `WatchDirs` to a 150ms trailing-edge debounce so editor truncate+write bursts never hot-reload a transient 0-byte file and wipe script commands/triggers.
+- **Virtual-Map Exits & Boss Anchors** (`bc18d48`, `f2f3e65`, `93036b3`): Marked duplicate minimap fingerprints ambiguous, prevented warping anchored coordinates, anchored all 10 Catalaunia boss rooms, reconciled virtual exits on `look`/revisit, and back-filled closed door links.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added
