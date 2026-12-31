@@ -206,7 +206,8 @@ Command execution through MCP (`send_command`, `queue_command`) is governed by t
 
 Drop `.lua` files into `~/.config/abacura/scripts/` (outside this repository) to build personal automation. Files load alphabetically and hot-reload automatically when saved; prefix a filename with `_` (e.g., `_mychar.lua`) to keep it opt-in via `scripts = [...]` in a specific `[sessions.<name>]` block.
 
-For detailed Go architecture notes and additional configuration examples, see [`abacura-go/config.example.toml`](abacura-go/config.example.toml).
+- **Full Lua Scripting & AI Agent Guide:** See [`docs/LUA_SCRIPTING.md`](docs/LUA_SCRIPTING.md) for the complete API reference (`on_action`, `on_event`, `on_command`, `queue.*`, `state.*`, `atlas.*`, `ui.panel`, Kallisti `char.*`/`room.*`/`wilderness.*`, hot-reload patterns, and examples).
+- For additional configuration examples, see [`abacura-go/config.example.toml`](abacura-go/config.example.toml).
 
 ---
 
