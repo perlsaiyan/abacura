@@ -74,9 +74,19 @@ func (s *Server) Start() error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp", s.handleMCP)
+	mux.HandleFunc("/docs", s.handleDocs("all"))
+	mux.HandleFunc("/docs/mcp", s.handleDocs("mcp"))
+	mux.HandleFunc("/docs/lua", s.handleDocs("lua"))
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		s.handleDocs("all")(w, r)
 	})
 
 	s.httpSrv = &http.Server{
@@ -105,13 +115,37 @@ func (s *Server) Close() error {
 	return nil
 }
 
-func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request) bool {
 	if s.authToken != "" {
 		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if got != s.authToken {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleDocs(topic string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAuth(w, r) {
 			return
 		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(GuideMarkdown(topic)))
+		}
+	}
+}
+
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAuth(w, r) {
+		return
 	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -153,6 +187,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 					"name":    "abacura-mcp",
 					"version": version.Version,
 				},
+				"instructions": InitializeInstructions,
 			},
 		}
 
@@ -161,7 +196,8 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 
 	case "tools/list":
 		defs := s.aiSvc.StandardTools()
-		tools := make([]map[string]any, 0, len(defs))
+		tools := make([]map[string]any, 0, len(defs)+1)
+		tools = append(tools, getGuideToolDef())
 		for _, td := range defs {
 			tools = append(tools, map[string]any{
 				"name":        td.Name,
@@ -187,6 +223,19 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 				Error:   &rpcError{Code: -32602, Message: "invalid params: " + err.Error()},
 			}
 		}
+		if params.Name == "get_guide" {
+			var args struct {
+				Topic string `json:"topic"`
+			}
+			_ = json.Unmarshal(params.Arguments, &args)
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"content": []map[string]any{{"type": "text", "text": GuideMarkdown(args.Topic)}},
+				},
+			}
+		}
 		defaultSes := "null"
 		if names := s.aiSvc.Bridge.SessionNames(); len(names) > 0 {
 			defaultSes = names[len(names)-1]
@@ -201,8 +250,8 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 		}
 
 	case "resources/list":
+		res := docResources()
 		names := s.aiSvc.Bridge.SessionNames()
-		res := make([]map[string]any, 0, len(names))
 		for _, n := range names {
 			res = append(res, map[string]any{
 				"uri":      "abacura://sessions/" + n,
@@ -221,6 +270,44 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 			URI string `json:"uri"`
 		}
 		_ = json.Unmarshal(req.Params, &params)
+		switch params.URI {
+		case "abacura://docs/guide", "abacura://docs/all":
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"contents": []map[string]any{{
+						"uri":      params.URI,
+						"mimeType": "text/markdown",
+						"text":     GuideMarkdown("all"),
+					}},
+				},
+			}
+		case "abacura://docs/mcp":
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"contents": []map[string]any{{
+						"uri":      params.URI,
+						"mimeType": "text/markdown",
+						"text":     GuideMarkdown("mcp"),
+					}},
+				},
+			}
+		case "abacura://docs/lua":
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"contents": []map[string]any{{
+						"uri":      params.URI,
+						"mimeType": "text/markdown",
+						"text":     GuideMarkdown("lua"),
+					}},
+				},
+			}
+		}
 		name := strings.TrimPrefix(params.URI, "abacura://sessions/")
 		stateText := s.aiSvc.ExecuteTool(ctx, name, "mcp", "get_session_state", json.RawMessage(fmt.Sprintf(`{"session":%q}`, name)))
 		return rpcResponse{

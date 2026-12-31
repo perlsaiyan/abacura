@@ -128,6 +128,12 @@ Secrets (MUD passwords, LLM API keys) can be stored in `~/.config/abacura/.env` 
 
 Abacura includes a built-in **Streamable HTTP MCP server** bound to loopback (`http://127.0.0.1:7331/mcp`) so external AI agents can read live telemetry, inspect logs, query Atlas pathfinding, and (when explicitly permitted) send or queue MUD commands.
 
+**Self-Discoverable Agent Onboarding:** You can simply point any AI agent at `http://127.0.0.1:7331/mcp` (or `GET http://127.0.0.1:7331/docs`) — Abacura embeds its complete MCP interaction & Lua 5.1 scripting reference directly in the binary via:
+- MCP `initialize` `instructions`
+- MCP Resources: `abacura://docs/guide`, `abacura://docs/mcp`, `abacura://docs/lua`
+- MCP Tool: `get_guide({"topic": "all" | "mcp" | "lua"})`
+- Plain HTTP Markdown endpoints: `GET /`, `GET /docs`, `GET /docs/mcp`, `GET /docs/lua`
+
 ### 1. Enable MCP in Abacura
 
 Either start with `--mcp`, or enable permanently in `~/.config/abacura/config.toml`:
