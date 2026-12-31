@@ -5,4 +5,4 @@ package version
 // It can also be overridden at build time via:
 //
 //	-ldflags "-X github.com/perlsaiyan/abacura/abacura-go/internal/version.Version=x.y.z"
-var Version = "1.2.1"
+var Version = "1.2.2"

@@ -2,6 +2,15 @@
 
 All notable changes to Abacura Go are documented in this file.
 
+## [1.2.2] - 2026-12-31
+
+### Added
+- **Self-Discoverable Built-in MCP & Lua Agent Guides** (`c48bf6b`, `e88a348`): Compiled the full **MCP Agent Guide** and **Lua 5.1 Scripting API Reference** (`docs/LUA_SCRIPTING.md`) directly into the Abacura binary via `//go:embed`, exposed on the MCP server port (`127.0.0.1:7331`) through:
+  - MCP `initialize` `instructions`
+  - MCP Resources (`abacura://docs/guide`, `abacura://docs/mcp`, `abacura://docs/lua`)
+  - MCP Tool `get_guide({"topic": "all" | "mcp" | "lua"})`
+  - Plain HTTP Markdown endpoints (`GET /`, `GET /docs`, `GET /docs/mcp`, `GET /docs/lua`, honoring `Bearer` auth when configured).
+
 ## [1.2.1] - 2026-12-31
 
 ### Added
