@@ -902,4 +902,18 @@ func TestDoorKeywordLearnedAndPersistedInAtlas(t *testing.T) {
 	if len(cmds) != 2 || cmds[0] != "open gate west" || cmds[1] != "west" {
 		t.Fatalf("expected EffectiveCommands=['open gate west', 'west'], got %v", cmds)
 	}
+
+	// Verify up/down (`above`/`below`) door keywords too
+	a.OnGMCP("Room.Info", nil, map[string]any{
+		"num": "5003", "name": "Back Room", "area": "Keep", "terrain": "Inside",
+		"exits": map[string]any{"down": "C"},
+	})
+	downLine := "The crate below seems to be closed."
+	if hits := api.triggers.Process(&automation.LineContext{Stripped: downLine, Raw: downLine}); hits == 0 {
+		t.Fatalf("expected trigger to match %q", downLine)
+	}
+	r5003, _ := w.GetRoom("5003")
+	if r5003.Exits["down"].Door != "crate" || !r5003.Exits["down"].Closes {
+		t.Fatalf("expected 5003 down door='crate' Closes=true, got %+v", r5003.Exits["down"])
+	}
 }

@@ -768,7 +768,7 @@ func (a *Adapter) InitSession(api mud.SessionAPI) {
 	_, _ = api.AddTrigger(&automation.Trigger{
 		Name:    "kallisti_learn_door_keyword",
 		Source:  "kallisti",
-		Pattern: `^The (.+?) (?:to the (north|south|east|west)|(above you)|(below you)) seems to be closed\.`,
+		Pattern: `^The (.+?) (?:to the (north|south|east|west)|(above)|(below)) seems to be closed\.`,
 		Callback: func(_ *automation.LineContext, m []string) {
 			w := api.World()
 			if w == nil || len(m) < 5 {
