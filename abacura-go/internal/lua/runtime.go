@@ -41,7 +41,7 @@ type Host interface {
 	EnqueueChain(tasks ...automation.Task) []uint64
 	FlushQueue(queueName string) int
 	RemoveQueuedCmd(cmd string) int
-	QueueLen() int
+	QueueLen(queueName string) int
 	GMCPValue(pkg string) (any, bool)
 	GMCPItems(location string) []map[string]any
 	SendGMCP(pkg string, payload any) error
@@ -884,7 +884,8 @@ func (rt *Runtime) registerAPI() {
 		return 1
 	}))
 	qTbl.RawSetString("size", L.NewFunction(func(L *glua.LState) int {
-		L.Push(glua.LNumber(rt.host.QueueLen()))
+		qname := L.OptString(1, "")
+		L.Push(glua.LNumber(rt.host.QueueLen(qname)))
 		return 1
 	}))
 	L.SetGlobal("queue", qTbl)

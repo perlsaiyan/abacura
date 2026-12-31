@@ -1581,7 +1581,25 @@ func (s *Session) EnqueueTask(t automation.Task) uint64            { return s.Qu
 func (s *Session) EnqueueChain(tasks ...automation.Task) []uint64  { return s.Queue.AddChain(tasks...) }
 func (s *Session) FlushQueue(q string) int                         { return s.Queue.Flush(q) }
 func (s *Session) RemoveQueuedCmd(cmd string) int                  { return s.Queue.RemoveByCmd(cmd) }
-func (s *Session) QueueLen() int                                   { return len(s.Queue.Snapshot().Tasks) }
+func (s *Session) QueueLen(queueName string) int {
+	tasks := s.Queue.Snapshot().Tasks
+	q := strings.ToLower(strings.TrimSpace(queueName))
+	if q == "" {
+		return len(tasks)
+	}
+	n := 0
+	for _, t := range tasks {
+		tq := strings.ToLower(strings.TrimSpace(t.Queue))
+		if q == "active" {
+			if tq != "nco" && tq != "move" {
+				n++
+			}
+		} else if tq == q {
+			n++
+		}
+	}
+	return n
+}
 func (s *Session) GMCPValue(pkg string) (any, bool)                { return s.GMCP.Value(pkg) }
 func (s *Session) GMCPItems(loc string) []map[string]any           { return s.GMCP.Items(loc) }
 func (s *Session) SendGMCP(pkg string, payload any) error {

@@ -75,7 +75,23 @@ func (f *fakeHost) EnqueueTask(t automation.Task) uint64           { return f.qu
 func (f *fakeHost) EnqueueChain(tasks ...automation.Task) []uint64 { return f.queue.AddChain(tasks...) }
 func (f *fakeHost) FlushQueue(q string) int                        { return f.queue.Flush(q) }
 func (f *fakeHost) RemoveQueuedCmd(cmd string) int                 { return f.queue.RemoveByCmd(cmd) }
-func (f *fakeHost) QueueLen() int                                  { return len(f.queue.Snapshot().Tasks) }
+func (f *fakeHost) QueueLen(queueName string) int {
+	tasks := f.queue.Snapshot().Tasks
+	if queueName == "" {
+		return len(tasks)
+	}
+	n := 0
+	for _, t := range tasks {
+		if queueName == "active" {
+			if t.Queue != "nco" && t.Queue != "move" {
+				n++
+			}
+		} else if t.Queue == queueName {
+			n++
+		}
+	}
+	return n
+}
 func (f *fakeHost) GMCPValue(pkg string) (any, bool)                       { return nil, false }
 func (f *fakeHost) GMCPItems(location string) []map[string]any             { return nil }
 func (f *fakeHost) SendGMCP(pkg string, payload any) error                 { return nil }
