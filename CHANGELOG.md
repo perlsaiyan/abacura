@@ -2,6 +2,18 @@
 
 All notable changes to Abacura Go are documented in this file.
 
+## [1.2.4] - 2027-01-01
+
+### Added
+- **Automatic Split-Scrollback with Live Tail** (`bddb13d`):
+  - Scrolling up (`PgUp`, mouse wheel, or `Ctrl+F` search) automatically splits the output pane into ~70% frozen scrollback history on top, a clickable divider bar (`↑ SCROLLBACK (N%) · ↓ LIVE · Esc / End / Click to return`), and a ~30% live tail (4–10 rows) at the bottom streaming incoming combat, prompts, and tells in real time with zero duplicate rows.
+  - Native pane-aware mouse text selection works independently in both the top scrollback half and the bottom live tail.
+  - Collapses seamlessly back into a full-height live pane as soon as you return to bottom.
+- **Jump-to-Live Keystrokes & Click** (`bddb13d`):
+  - Jump immediately back to live output with `Esc` (when scrolled up), `Ctrl+End`, `Alt+End`, `Shift+End`, bare `End` (when the input box is empty, preserving cursor editing while typing), or by clicking the split-scrollback divider bar.
+  - Jump to top of scrollback with `Ctrl+Home`, `Alt+Home`, or `Shift+Home`.
+  - Status bar displays a `↑ SCROLLBACK N% (Esc/End: Live)` indicator while scrolled up.
+
 ## [1.2.3] - 2026-12-31
 
 ### Added
