@@ -338,6 +338,7 @@ func (m *AppModel) ensureView(name string) *sessionView {
 		mapStyle:    m.defaultMapStyle,
 		histIdx:     -1,
 	}
+	sv.scroll.SetSplitScrollback(true)
 	if snap, ok := m.backend.SessionSnapshot(name); ok {
 		sv.connected = snap.Connected
 		sv.passwordMode = snap.PasswordOn
@@ -632,9 +633,19 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 		if m.aiInput {
 			m.setAIInputMode(false)
 		}
-		m.clearSelectionsExcept(r.name)
 		relX := mouse.X - r.x
 		relY := mouse.Y - r.y
+
+		// Clicking the split-scrollback divider bar jumps immediately back to live output!
+		if r.sv.IsDividerRow(relY) {
+			r.sv.GotoBottom()
+			r.sv.ClearSelection()
+			m.selDragging = false
+			m.selPane = ""
+			return m, nil
+		}
+
+		m.clearSelectionsExcept(r.name)
 
 		now := time.Now()
 		if !m.lastClickAt.IsZero() && now.Sub(m.lastClickAt) <= 400*time.Millisecond &&
@@ -1138,6 +1149,20 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
+	// Esc when scrolled up jumps straight back to live bottom (collapsing split-scrollback)!
+	if key == "esc" {
+		if sv := m.views[m.activeSession]; sv != nil {
+			if !sv.scroll.AtBottom() {
+				sv.scroll.GotoBottom()
+				return m, nil
+			}
+			if !sv.commsScroll.AtBottom() {
+				sv.commsScroll.GotoBottom()
+				return m, nil
+			}
+		}
+	}
+
 	// Reset Tab completion cycle on any non-Tab keypress.
 	if key != "tab" {
 		m.tabMatches = nil
@@ -1310,17 +1335,27 @@ func (m *AppModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case "shift+home":
+	case "shift+home", "ctrl+home", "alt+home":
 		if sv := m.views[m.activeSession]; sv != nil {
 			sv.scroll.GotoTop()
 		}
 		return m, nil
 
-	case "shift+end":
+	case "shift+end", "ctrl+end", "alt+end":
 		if sv := m.views[m.activeSession]; sv != nil {
 			sv.scroll.GotoBottom()
 		}
 		return m, nil
+
+	case "end":
+		// Bare End jumps back to live bottom when scrolled up and the input line is empty
+		// (when typing text, End keeps moving the cursor to the end of the input line).
+		if m.input.Value() == "" {
+			if sv := m.views[m.activeSession]; sv != nil && !sv.scroll.AtBottom() {
+				sv.scroll.GotoBottom()
+				return m, nil
+			}
+		}
 
 	case "up":
 		m.navigateHistory(-1)
@@ -2129,6 +2164,8 @@ func (m *AppModel) renderStatusBar() string {
 	}
 	if m.copyToast != "" {
 		right = m.styles.Connected.Render(m.copyToast)
+	} else if !sv.scroll.AtBottom() {
+		right = m.styles.TabBadge.Render(fmt.Sprintf("↑ SCROLLBACK %d%% (Esc/End: Live)", sv.scroll.ScrollPercent()))
 	}
 	left := fmt.Sprintf("Session: %s [%s]%s | AI:%s | Lines: %d | Scroll: %d%%",
 		m.activeSession, conn, modeTag, aiMode, sv.scroll.LineCount(), sv.scroll.ScrollPercent())

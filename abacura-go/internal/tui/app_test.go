@@ -775,3 +775,66 @@ func TestPaneAwareMouseSelectionClampsToPaneAndCopiesClipboard(t *testing.T) {
 		t.Fatalf("Ctrl+C with active selection must NOT quit Abacura!")
 	}
 }
+
+func TestSplitScrollbackJumpToLiveKeysAndDividerClick(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Global.LogDir = ""
+	cfg.Global.ScriptDirs = nil
+
+	mgr := engine.NewManager(cfg, nil, nil)
+	defer mgr.Shutdown()
+
+	m := NewAppModel(mgr)
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	sv := m.ensureView(m.activeSession)
+	for i := 0; i < 80; i++ {
+		sv.scroll.Append(fmt.Sprintf("combat log line %02d", i))
+	}
+
+	// 1. PgUp activates split-scrollback and shows status bar indicator.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	if sv.scroll.AtBottom() || !sv.scroll.IsSplitActive() {
+		t.Fatalf("expected PgUp to activate split-scrollback")
+	}
+	if !strings.Contains(m.renderStatusBar(), "SCROLLBACK") {
+		t.Fatalf("expected SCROLLBACK hint in status bar, got %q", m.renderStatusBar())
+	}
+
+	// 2. Esc jumps straight back to live bottom.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if !sv.scroll.AtBottom() || sv.scroll.IsSplitActive() {
+		t.Fatalf("expected Esc to jump back to live bottom")
+	}
+
+	// 3. Bare End jumps to bottom when input is empty.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnd})
+	if !sv.scroll.AtBottom() {
+		t.Fatalf("expected bare End (empty input) to jump back to live bottom")
+	}
+
+	// 4. Bare End preserves input editing when text is typed, while Ctrl+End still jumps to bottom.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	m.input.SetValue("cast heal")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnd})
+	if sv.scroll.AtBottom() {
+		t.Fatalf("bare End with non-empty input should not steal cursor editing")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnd, Mod: tea.ModCtrl})
+	if !sv.scroll.AtBottom() {
+		t.Fatalf("expected Ctrl+End to jump back to live bottom even with text in input")
+	}
+	m.input.Reset()
+
+	// 5. Clicking the split-scrollback divider bar jumps back to live bottom!
+	m.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	rect, ok := m.textPaneByName("center")
+	if !ok {
+		t.Fatalf("expected center pane rect")
+	}
+	topH, _ := sv.scroll.SplitHeights()
+	m.Update(tea.MouseClickMsg(tea.Mouse{X: rect.x + 5, Y: rect.y + topH, Button: tea.MouseLeft}))
+	if !sv.scroll.AtBottom() || m.selDragging {
+		t.Fatalf("expected clicking split-scrollback divider to jump to bottom without starting drag")
+	}
+}

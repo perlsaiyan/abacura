@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"unicode"
@@ -48,6 +49,8 @@ type ScrollView struct {
 	selActive bool
 	selAnchor ScrollPos
 	selFocus  ScrollPos
+
+	splitScrollback bool
 }
 
 func NewScrollView(maxEntries int) *ScrollView {
@@ -72,6 +75,43 @@ func (sv *ScrollView) SetSize(width, height int) {
 
 func (sv *ScrollView) Width() int  { return sv.width }
 func (sv *ScrollView) Height() int { return sv.height }
+
+// SetSplitScrollback enables automatic split-pane scrollback: whenever the user
+// scrolls up (offsetFromEnd > 0) and the viewport is tall enough, the top portion
+// stays frozen on scrollback history while a live tail streams at the bottom.
+func (sv *ScrollView) SetSplitScrollback(on bool) {
+	sv.splitScrollback = on
+}
+
+// SplitScrollbackEnabled reports whether automatic split-scrollback is enabled.
+func (sv *ScrollView) SplitScrollbackEnabled() bool { return sv.splitScrollback }
+
+// IsSplitActive reports whether the viewport is currently rendering split-scrollback.
+func (sv *ScrollView) IsSplitActive() bool {
+	_, liveH := sv.SplitHeights()
+	return liveH > 0
+}
+
+// SplitHeights returns (topScrollbackHeight, liveTailHeight).
+// When not split (pinned to bottom, disabled, or viewport too short), returns (sv.height, 0).
+// When split, row index `topH` is the 1-line divider bar, so topH + 1 + liveH == sv.height.
+func (sv *ScrollView) SplitHeights() (topH, liveH int) {
+	if !sv.splitScrollback || sv.offsetFromEnd <= 0 || sv.height < 10 {
+		return sv.height, 0
+	}
+	liveH = clampInt(sv.height*3/10, 4, 10)
+	topH = sv.height - 1 - liveH
+	if topH < 4 {
+		return sv.height, 0
+	}
+	return topH, liveH
+}
+
+// IsDividerRow reports whether viewport-local row y is the split-scrollback divider bar.
+func (sv *ScrollView) IsDividerRow(row int) bool {
+	topH, liveH := sv.SplitHeights()
+	return liveH > 0 && row == topH
+}
 
 func (sv *ScrollView) LineCount() int { return len(sv.entries) }
 
@@ -158,8 +198,29 @@ func (sv *ScrollView) ScrollDown(n int) {
 	}
 }
 
-func (sv *ScrollView) PageUp()   { sv.ScrollUp(max(1, sv.height-2)) }
-func (sv *ScrollView) PageDown() { sv.ScrollDown(max(1, sv.height-2)) }
+func (sv *ScrollView) PageUp() {
+	if topH, liveH := sv.SplitHeights(); liveH > 0 {
+		sv.ScrollUp(max(1, topH-2))
+		return
+	}
+	// When entering split-scrollback from the bottom, step by the upcoming top pane height.
+	if sv.splitScrollback && sv.height >= 10 {
+		liveH := clampInt(sv.height*3/10, 4, 10)
+		topH := sv.height - 1 - liveH
+		sv.ScrollUp(max(1, topH-2))
+		return
+	}
+	sv.ScrollUp(max(1, sv.height-2))
+}
+
+func (sv *ScrollView) PageDown() {
+	if topH, liveH := sv.SplitHeights(); liveH > 0 {
+		sv.ScrollDown(max(1, topH-2))
+		return
+	}
+	sv.ScrollDown(max(1, sv.height-2))
+}
+
 func (sv *ScrollView) GotoBottom() {
 	sv.offsetFromEnd = 0
 }
@@ -256,9 +317,24 @@ func (sv *ScrollView) scrollToEntry(entryIdx int) {
 		rowsBelow += len(sv.entries[i].visualRows)
 	}
 	sv.ensureWrapped(&sv.entries[entryIdx])
-	targetOff := rowsBelow - sv.height/2
-	if targetOff < 0 {
-		targetOff = 0
+	var targetOff int
+	if sv.splitScrollback && sv.height >= 10 {
+		liveH := clampInt(sv.height*3/10, 4, 10)
+		topH := sv.height - 1 - liveH
+		if rowsBelow < liveH {
+			// Match is already visible in the live tail at the bottom.
+			targetOff = 0
+		} else {
+			targetOff = rowsBelow - liveH - topH/2
+			if targetOff < 1 {
+				targetOff = 1
+			}
+		}
+	} else {
+		targetOff = rowsBelow - sv.height/2
+		if targetOff < 0 {
+			targetOff = 0
+		}
 	}
 	maxOff := sv.maxOffset()
 	if targetOff > maxOff {
@@ -320,10 +396,16 @@ func (sv *ScrollView) maxOffset() int {
 		sv.ensureWrapped(&sv.entries[i])
 		total += len(sv.entries[i].visualRows)
 	}
-	if total <= sv.height {
+	// When split-scrollback is active, topH + liveH == sv.height - 1 (1 row is the divider),
+	// and top pane starts at offset = liveH + offsetFromEnd.
+	visRows := sv.height
+	if sv.splitScrollback && sv.height >= 10 {
+		visRows = sv.height - 1
+	}
+	if total <= visRows {
 		return 0
 	}
-	return total - sv.height
+	return total - visRows
 }
 
 func (sv *ScrollView) ensureWrapped(e *wrappedEntry) {
@@ -477,17 +559,18 @@ func fixDarkBlackANSI(raw string) string {
 	return b.String()
 }
 
-// visibleRows collects the exact visual rows currently displayed in the viewport
-// in top-to-bottom order.
-func (sv *ScrollView) visibleRows() []visibleRow {
-	if sv.width <= 0 || sv.height <= 0 || len(sv.entries) == 0 {
+// visibleRowsAt collects up to `height` visual rows ending `skip` rows from the end
+// of history, returned in top-to-bottom chronological order.
+func (sv *ScrollView) visibleRowsAt(skip, height int) []visibleRow {
+	if sv.width <= 0 || height <= 0 || len(sv.entries) == 0 {
 		return nil
 	}
-	need := sv.height
-	skip := sv.offsetFromEnd
-	collected := make([]visibleRow, 0, need)
+	if skip < 0 {
+		skip = 0
+	}
+	collected := make([]visibleRow, 0, height)
 
-	for i := len(sv.entries) - 1; i >= 0 && len(collected) < need; i-- {
+	for i := len(sv.entries) - 1; i >= 0 && len(collected) < height; i-- {
 		sv.ensureWrapped(&sv.entries[i])
 		rows := sv.entries[i].visualRows
 		if skip >= len(rows) {
@@ -496,7 +579,7 @@ func (sv *ScrollView) visibleRows() []visibleRow {
 		}
 		end := len(rows) - skip
 		skip = 0
-		for j := end - 1; j >= 0 && len(collected) < need; j-- {
+		for j := end - 1; j >= 0 && len(collected) < height; j-- {
 			collected = append(collected, visibleRow{
 				entryIdx: i,
 				subRow:   j,
@@ -505,11 +588,64 @@ func (sv *ScrollView) visibleRows() []visibleRow {
 		}
 	}
 
-	// Reverse so oldest visible row is at index 0 (top of viewport).
+	// Reverse so oldest visible row is at index 0 (top of slice).
 	for i, j := 0, len(collected)-1; i < j; i, j = i+1, j-1 {
 		collected[i], collected[j] = collected[j], collected[i]
 	}
 	return collected
+}
+
+// visibleRows collects the exact visual rows currently displayed in the viewport
+// in top-to-bottom order (when unsplit).
+func (sv *ScrollView) visibleRows() []visibleRow {
+	return sv.visibleRowsAt(sv.offsetFromEnd, sv.height)
+}
+
+// rowAtViewport resolves a viewport-local row index to its visibleRow (handling both
+// unsplit and split-scrollback modes). Returns ok=false on the divider row or empty rows.
+func (sv *ScrollView) rowAtViewport(row int) (visibleRow, []visibleRow, int, bool) {
+	topH, liveH := sv.SplitHeights()
+	if liveH == 0 {
+		rows := sv.visibleRowsAt(sv.offsetFromEnd, sv.height)
+		if len(rows) == 0 {
+			return visibleRow{}, nil, 0, false
+		}
+		if row < 0 {
+			row = 0
+		}
+		if row >= len(rows) {
+			return rows[len(rows)-1], rows, len(rows) - 1, false
+		}
+		return rows[row], rows, row, true
+	}
+	if row == topH {
+		return visibleRow{}, nil, 0, false
+	}
+	if row < topH {
+		rows := sv.visibleRowsAt(sv.offsetFromEnd+liveH, topH)
+		if len(rows) == 0 {
+			return visibleRow{}, nil, 0, false
+		}
+		if row < 0 {
+			row = 0
+		}
+		if row >= len(rows) {
+			return rows[len(rows)-1], rows, len(rows) - 1, false
+		}
+		return rows[row], rows, row, true
+	}
+	subRow := row - topH - 1
+	rows := sv.visibleRowsAt(0, liveH)
+	if len(rows) == 0 {
+		return visibleRow{}, nil, 0, false
+	}
+	if subRow < 0 {
+		subRow = 0
+	}
+	if subRow >= len(rows) {
+		return rows[len(rows)-1], rows, len(rows) - 1, false
+	}
+	return rows[subRow], rows, subRow, true
 }
 
 func posLess(a, b ScrollPos) bool {
@@ -530,23 +666,21 @@ func (sv *ScrollView) orderedSelection() (ScrollPos, ScrollPos) {
 }
 
 func (sv *ScrollView) posAt(col, row int) (ScrollPos, bool) {
-	rows := sv.visibleRows()
+	if sv.IsDividerRow(row) {
+		// Clamp divider drag cleanly to the bottom of the top scrollback section.
+		row = row - 1
+	}
+	vr, rows, _, exact := sv.rowAtViewport(row)
 	if len(rows) == 0 {
 		return ScrollPos{}, false
 	}
-	if row < 0 {
-		row = 0
-	}
-	if row >= len(rows) {
-		// Clicked/dragged into blank space below the last populated line: clamp to end of last row.
-		last := rows[len(rows)-1]
+	if !exact {
 		return ScrollPos{
-			Entry:  last.entryIdx,
-			SubRow: last.subRow,
-			Col:    ansi.StringWidth(last.raw),
+			Entry:  vr.entryIdx,
+			SubRow: vr.subRow,
+			Col:    ansi.StringWidth(vr.raw),
 		}, true
 	}
-	vr := rows[row]
 	if col < 0 {
 		col = 0
 	}
@@ -559,6 +693,10 @@ func (sv *ScrollView) posAt(col, row int) (ScrollPos, bool) {
 
 // StartSelection begins a mouse drag text selection at viewport-local (col, row).
 func (sv *ScrollView) StartSelection(col, row int) bool {
+	if sv.IsDividerRow(row) {
+		sv.ClearSelection()
+		return false
+	}
 	pos, ok := sv.posAt(col, row)
 	if !ok {
 		sv.ClearSelection()
@@ -588,12 +726,11 @@ func isWordRune(r rune) bool {
 
 // SelectWordAt selects the contiguous word under viewport-local (col, row) (for double-click).
 func (sv *ScrollView) SelectWordAt(col, row int) bool {
-	rows := sv.visibleRows()
-	if row < 0 || row >= len(rows) {
+	vr, _, _, exact := sv.rowAtViewport(row)
+	if !exact {
 		sv.ClearSelection()
 		return false
 	}
-	vr := rows[row]
 	plain := ansi.Strip(vr.raw)
 	if plain == "" {
 		sv.ClearSelection()
@@ -643,12 +780,12 @@ func (sv *ScrollView) SelectWordAt(col, row int) bool {
 
 // SelectLineAt selects the full logical unwrapped entry at viewport-local row (for triple-click).
 func (sv *ScrollView) SelectLineAt(row int) bool {
-	rows := sv.visibleRows()
-	if row < 0 || row >= len(rows) {
+	vr, _, _, exact := sv.rowAtViewport(row)
+	if !exact {
 		sv.ClearSelection()
 		return false
 	}
-	entryIdx := rows[row].entryIdx
+	entryIdx := vr.entryIdx
 	if entryIdx < 0 || entryIdx >= len(sv.entries) {
 		sv.ClearSelection()
 		return false
@@ -791,28 +928,8 @@ func highlightSelectionRow(row string, c0, c1, viewWidth int, extendToEdge bool)
 	return prefix + selOpen + selText + selClose + suffix
 }
 
-// View renders exactly sv.height rows in O(sv.height + sv.offsetFromEnd) time.
-func (sv *ScrollView) View() string {
-	if sv.width <= 0 || sv.height <= 0 {
-		return ""
-	}
-	if len(sv.entries) == 0 {
-		return strings.Repeat("\n", sv.height-1)
-	}
-
-	vrows := sv.visibleRows()
-	activeMatchEntry := -1
-	if sv.searchRe != nil && sv.searchCursor >= 0 && sv.searchCursor < len(sv.searchMatches) {
-		activeMatchEntry = sv.searchMatches[sv.searchCursor]
-	}
-
-	hasSel := sv.HasSelection()
-	var selStart, selEnd ScrollPos
-	if hasSel {
-		selStart, selEnd = sv.orderedSelection()
-	}
-
-	collected := make([]string, 0, sv.height)
+func (sv *ScrollView) renderRows(vrows []visibleRow, targetHeight int, activeMatchEntry int, hasSel bool, selStart, selEnd ScrollPos) []string {
+	out := make([]string, 0, targetHeight)
 	for _, vr := range vrows {
 		row := vr.raw
 		if sv.searchRe != nil {
@@ -843,11 +960,62 @@ func (sv *ScrollView) View() string {
 				row = highlightSelectionRow(row, c0, c1, sv.width, extend)
 			}
 		}
-		collected = append(collected, row)
+		out = append(out, row)
+	}
+	for len(out) < targetHeight {
+		out = append(out, "")
+	}
+	return out
+}
+
+func (sv *ScrollView) renderSplitDivider() string {
+	label := fmt.Sprintf(" ↑ SCROLLBACK (%d%%) · ↓ LIVE · Esc / End / Click to return ", sv.ScrollPercent())
+	lw := ansi.StringWidth(label)
+	var line string
+	if lw >= sv.width {
+		line = ansi.Cut(label, 0, sv.width)
+	} else {
+		left := (sv.width - lw) / 2
+		right := sv.width - lw - left
+		line = strings.Repeat("─", left) + label + strings.Repeat("─", right)
+	}
+	return "\x1b[1;38;2;249;226;175;48;2;49;50;68m" + line + "\x1b[0m"
+}
+
+// View renders exactly sv.height rows in O(sv.height + sv.offsetFromEnd) time.
+// When split-scrollback is enabled and offsetFromEnd > 0, renders scrollback history
+// in the top pane, a clickable divider bar, and the live tail at the bottom.
+func (sv *ScrollView) View() string {
+	if sv.width <= 0 || sv.height <= 0 {
+		return ""
+	}
+	if len(sv.entries) == 0 {
+		return strings.Repeat("\n", sv.height-1)
 	}
 
-	for len(collected) < sv.height {
-		collected = append(collected, "")
+	activeMatchEntry := -1
+	if sv.searchRe != nil && sv.searchCursor >= 0 && sv.searchCursor < len(sv.searchMatches) {
+		activeMatchEntry = sv.searchMatches[sv.searchCursor]
 	}
+
+	hasSel := sv.HasSelection()
+	var selStart, selEnd ScrollPos
+	if hasSel {
+		selStart, selEnd = sv.orderedSelection()
+	}
+
+	topH, liveH := sv.SplitHeights()
+	if liveH > 0 {
+		topRows := sv.renderRows(sv.visibleRowsAt(sv.offsetFromEnd+liveH, topH), topH, activeMatchEntry, hasSel, selStart, selEnd)
+		liveRows := sv.renderRows(sv.visibleRowsAt(0, liveH), liveH, activeMatchEntry, hasSel, selStart, selEnd)
+		collected := make([]string, 0, sv.height)
+		collected = append(collected, topRows...)
+		collected = append(collected, sv.renderSplitDivider())
+		collected = append(collected, liveRows...)
+		return strings.Join(collected, "\n")
+	}
+
+	vrows := sv.visibleRowsAt(sv.offsetFromEnd, sv.height)
+	collected := sv.renderRows(vrows, sv.height, activeMatchEntry, hasSel, selStart, selEnd)
 	return strings.Join(collected, "\n")
 }

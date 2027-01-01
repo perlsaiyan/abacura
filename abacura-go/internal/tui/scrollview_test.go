@@ -165,3 +165,74 @@ func TestScrollViewSelectionMultiLineWrappedWordAndLine(t *testing.T) {
 		t.Fatalf("expected selection cleared")
 	}
 }
+
+func TestScrollViewSplitScrollbackAndSelection(t *testing.T) {
+	sv := NewScrollView(200)
+	sv.SetSize(60, 20)
+	sv.SetSplitScrollback(true)
+	for i := 0; i < 60; i++ {
+		sv.Append(fmt.Sprintf("history line %02d", i))
+	}
+
+	// At bottom: unsplit, 20 lines, latest line 59 visible, no divider.
+	if sv.IsSplitActive() {
+		t.Fatalf("expected unsplit while AtBottom()")
+	}
+	v0 := sv.View()
+	if strings.Contains(v0, "SCROLLBACK") {
+		t.Fatalf("did not expect split divider while at bottom")
+	}
+
+	// Scroll up 5 rows: split activates with topH + 1 + liveH == 20.
+	sv.ScrollUp(5)
+	if !sv.IsSplitActive() {
+		t.Fatalf("expected split-scrollback active after ScrollUp")
+	}
+	topH, liveH := sv.SplitHeights()
+	if topH+1+liveH != 20 || liveH < 4 || topH < 4 {
+		t.Fatalf("unexpected SplitHeights(%d, %d) for height 20", topH, liveH)
+	}
+
+	rows := strings.Split(sv.View(), "\n")
+	if len(rows) != 20 {
+		t.Fatalf("expected 20 rendered rows, got %d", len(rows))
+	}
+	if !strings.Contains(rows[topH], "SCROLLBACK") {
+		t.Fatalf("expected divider at row %d, got %q", topH, rows[topH])
+	}
+	// Bottom live tail must show line 59 (latest), while top scrollback shows older lines with zero overlap!
+	if !strings.Contains(rows[19], "history line 59") {
+		t.Fatalf("expected latest line 59 at bottom of live tail, got %q", rows[19])
+	}
+	topLastBefore := rows[topH-1]
+	if strings.Contains(topLastBefore, "history line 59") || strings.Contains(topLastBefore, fmt.Sprintf("history line %02d", 60-liveH)) {
+		t.Fatalf("top scrollback overlapped live tail: topLast=%q liveFirst=%q", topLastBefore, rows[topH+1])
+	}
+
+	// Appending a brand-new live line must appear in bottom live tail WITHOUT shifting the top scrollback!
+	sv.Append("LIVE COMBAT HIT!")
+	rowsAfter := strings.Split(sv.View(), "\n")
+	if rowsAfter[topH-1] != topLastBefore {
+		t.Fatalf("top scrollback shifted on new line: before=%q after=%q", topLastBefore, rowsAfter[topH-1])
+	}
+	if !strings.Contains(rowsAfter[19], "LIVE COMBAT HIT!") {
+		t.Fatalf("expected new live line in bottom live tail, got %q", rowsAfter[19])
+	}
+
+	// Selection works in BOTH top scrollback pane and bottom live tail!
+	if !sv.SelectLineAt(19) || sv.SelectedText() != "LIVE COMBAT HIT!" {
+		t.Fatalf("expected selecting bottom live row to return 'LIVE COMBAT HIT!', got %q", sv.SelectedText())
+	}
+	if !sv.SelectLineAt(topH-1) || sv.SelectedText() != strings.TrimSpace(topLastBefore) {
+		t.Fatalf("expected selecting top scrollback row to match %q, got %q", topLastBefore, sv.SelectedText())
+	}
+
+	// GotoBottom collapses split cleanly back to full-height live view.
+	sv.GotoBottom()
+	if sv.IsSplitActive() || !sv.AtBottom() {
+		t.Fatalf("expected GotoBottom to collapse split-scrollback")
+	}
+	if strings.Contains(sv.View(), "SCROLLBACK") {
+		t.Fatalf("did not expect divider after GotoBottom")
+	}
+}
