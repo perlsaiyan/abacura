@@ -941,3 +941,19 @@ func TestDoorKeywordLearnedAndPersistedInAtlas(t *testing.T) {
 		t.Fatalf("expected legacy multi-word door to normalize to 'open gates north', got %v", got)
 	}
 }
+
+func TestCharCarryOnCharacterPanel(t *testing.T) {
+	a := New()
+	a.OnGMCP("Char.Name", nil, map[string]any{"name": "Pif", "race": "Eldar", "class": "Druid", "level": 102})
+	a.OnGMCP("Char.Carry", nil, map[string]any{"items": 15, "max_items": 63, "weight": 956, "max_weight": 2165})
+
+	st := a.Snapshot()
+	if !st.HasCarry || st.CarryItems != 15 || st.CarryMaxItems != 63 || st.CarryWeight != 956 || st.CarryMaxWeight != 2165 {
+		t.Fatalf("unexpected carry state: %+v", st)
+	}
+
+	panel := a.RenderLeftPanel(28)
+	if !strings.Contains(panel, "Inv:") || !strings.Contains(panel, "15/63") || !strings.Contains(panel, "956/2165") {
+		t.Fatalf("expected Character panel to render Inv 15/63 and Wt 956/2165, got:\n%s", panel)
+	}
+}

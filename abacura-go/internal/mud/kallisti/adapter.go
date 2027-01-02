@@ -101,6 +101,11 @@ type State struct {
 	ProfPts         int
 	HasSkillPts     bool
 	HasProfPts      bool
+	CarryItems      int
+	CarryMaxItems   int
+	CarryWeight     int
+	CarryMaxWeight  int
+	HasCarry        bool
 	Wield, Hold     string
 	Shield, Quick   string
 	MountName       string
@@ -1648,6 +1653,11 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 					a.state.ProfPts = 0
 					a.state.HasSkillPts = false
 					a.state.HasProfPts = false
+					a.state.CarryItems = 0
+					a.state.CarryMaxItems = 0
+					a.state.CarryWeight = 0
+					a.state.CarryMaxWeight = 0
+					a.state.HasCarry = false
 					reqMeta = true
 					reqMetaForce = true
 				}
@@ -1785,6 +1795,25 @@ func (a *Adapter) OnGMCP(pkg string, _ json.RawMessage, decoded any) {
 				a.state.HasSkillPts = true
 			}
 			a.odometer.Update(a.state.XP, a.state.Gold+a.state.BankGold)
+		}
+	case "Char.Carry":
+		if isMap {
+			if n, ok := intField(m, "items"); ok {
+				a.state.CarryItems = n
+				a.state.HasCarry = true
+			}
+			if n, ok := intField(m, "max_items"); ok {
+				a.state.CarryMaxItems = n
+				a.state.HasCarry = true
+			}
+			if n, ok := intField(m, "weight"); ok {
+				a.state.CarryWeight = n
+				a.state.HasCarry = true
+			}
+			if n, ok := intField(m, "max_weight"); ok {
+				a.state.CarryMaxWeight = n
+				a.state.HasCarry = true
+			}
 		}
 	case "Char.Experience":
 		if isMap {
@@ -2871,6 +2900,19 @@ func (a *Adapter) RenderLeftPanel(width int) string {
 		fmt.Fprintf(&b, "%s %s  %s %s\n",
 			keyStyle.Render("SkP:"), skpStr,
 			keyStyle.Render("Prf:"), prfStr)
+		if st.HasCarry {
+			invText := fmt.Sprintf("%d/%d", st.CarryItems, st.CarryMaxItems)
+			if st.CarryMaxItems > 0 && st.CarryItems*100 >= st.CarryMaxItems*85 {
+				invText = warnStyle.Render(invText)
+			}
+			wtText := fmt.Sprintf("%d/%d", st.CarryWeight, st.CarryMaxWeight)
+			if st.CarryMaxWeight > 0 && st.CarryWeight*100 >= st.CarryMaxWeight*85 {
+				wtText = warnStyle.Render(wtText)
+			}
+			fmt.Fprintf(&b, "%s %s  %s %s\n",
+				keyStyle.Render("Inv:"), invText,
+				keyStyle.Render("Wt:"), wtText)
+		}
 	} else {
 		b.WriteString(mutedStyle.Render("(awaiting GMCP/MSDP)") + "\n")
 	}
