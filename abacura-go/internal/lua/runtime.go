@@ -17,6 +17,7 @@ import (
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/bestiary"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/perf"
 )
 
@@ -53,6 +54,7 @@ type Host interface {
 	ListSessions() []string
 	SendToSession(sessionName, line string) error
 	World() *atlas.World
+	Bestiary() *bestiary.Registry
 	CurrentRoomContext() string
 	CharName() string
 	CharLevel() int
@@ -1212,6 +1214,324 @@ func (rt *Runtime) registerAPI() {
 		return 1
 	}))
 	L.SetGlobal("atlas", atlasTbl)
+
+	// mob.* — shared MUD-agnostic bestiary / mob registry (backed by SQLite mobs + mob_rooms)
+	mobToLua := func(L *glua.LState, m bestiary.Mob) *glua.LTable {
+		tbl := L.NewTable()
+		tbl.RawSetString("key", glua.LString(m.Key))
+		tbl.RawSetString("name", glua.LString(m.Name))
+		tbl.RawSetString("mud", glua.LString(m.MUD))
+		tbl.RawSetString("kills", glua.LNumber(m.Kills))
+		tbl.RawSetString("deaths_to", glua.LNumber(m.DeathsTo))
+		tbl.RawSetString("notes", glua.LString(m.Notes))
+		tbl.RawSetString("first_seen", glua.LNumber(m.FirstSeen))
+		tbl.RawSetString("last_seen", glua.LNumber(m.LastSeen))
+		kwTbl := L.NewTable()
+		for i, kw := range m.Keywords {
+			kwTbl.RawSetInt(i+1, glua.LString(kw))
+		}
+		tbl.RawSetString("keywords", kwTbl)
+		if len(m.Keywords) > 0 {
+			tbl.RawSetString("keyword", glua.LString(m.Keywords[0]))
+		}
+		tagTbl := L.NewTable()
+		for i, t := range m.Tags {
+			tagTbl.RawSetInt(i+1, glua.LString(t))
+		}
+		tbl.RawSetString("tags", tagTbl)
+		if len(m.Metadata) > 0 {
+			tbl.RawSetString("meta", GoToLua(L, m.Metadata))
+		} else {
+			tbl.RawSetString("meta", L.NewTable())
+		}
+		roomsTbl := L.NewTable()
+		for vnum, rs := range m.Rooms {
+			rtbl := L.NewTable()
+			rtbl.RawSetString("vnum", glua.LString(rs.RoomVnum))
+			rtbl.RawSetString("area", glua.LString(rs.AreaName))
+			rtbl.RawSetString("seen", glua.LNumber(rs.SeenCount))
+			rtbl.RawSetString("last_seen", glua.LNumber(rs.LastSeen))
+			if len(rs.Metadata) > 0 {
+				rtbl.RawSetString("meta", GoToLua(L, rs.Metadata))
+			} else {
+				rtbl.RawSetString("meta", L.NewTable())
+			}
+			roomsTbl.RawSetString(vnum, rtbl)
+		}
+		tbl.RawSetString("rooms", roomsTbl)
+		return tbl
+	}
+
+	currentAreaName := func() string {
+		if v, ok := rt.host.GMCPValue("Room.Info"); ok {
+			if m, ok := v.(map[string]any); ok {
+				if area, ok := m["area"].(string); ok && strings.TrimSpace(area) != "" {
+					return strings.TrimSpace(area)
+				}
+				if zone, ok := m["zone"].(string); ok && strings.TrimSpace(zone) != "" {
+					return strings.TrimSpace(zone)
+				}
+			}
+		}
+		if w := rt.host.World(); w != nil {
+			if r, ok := w.GetRoom(rt.host.CurrentRoomContext()); ok && r.AreaName != "" {
+				return r.AreaName
+			}
+		}
+		return ""
+	}
+
+	luaStringList := func(v glua.LValue) []string {
+		switch tv := v.(type) {
+		case glua.LString:
+			if s := strings.TrimSpace(string(tv)); s != "" {
+				return []string{s}
+			}
+		case *glua.LTable:
+			var out []string
+			n := tv.MaxN()
+			for i := 1; i <= n; i++ {
+				if elem := tv.RawGetInt(i); elem != glua.LNil {
+					if s := strings.TrimSpace(elem.String()); s != "" {
+						out = append(out, s)
+					}
+				}
+			}
+			return out
+		}
+		return nil
+	}
+
+	mobTbl := L.NewTable()
+	mobTbl.RawSetString("count", L.NewFunction(func(L *glua.LState) int {
+		b := rt.host.Bestiary()
+		if b == nil {
+			L.Push(glua.LNumber(0))
+			return 1
+		}
+		L.Push(glua.LNumber(b.Count()))
+		return 1
+	}))
+	mobTbl.RawSetString("get", L.NewFunction(func(L *glua.LState) int {
+		b := rt.host.Bestiary()
+		if b == nil {
+			L.Push(glua.LNil)
+			return 1
+		}
+		m, ok := b.Get(L.CheckString(1))
+		if !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		L.Push(mobToLua(L, m))
+		return 1
+	}))
+	mobTbl.RawSetString("keyword", L.NewFunction(func(L *glua.LState) int {
+		b := rt.host.Bestiary()
+		if b == nil {
+			L.Push(glua.LNil)
+			return 1
+		}
+		kw := b.Keyword(L.CheckString(1))
+		if kw == "" {
+			L.Push(glua.LNil)
+			return 1
+		}
+		L.Push(glua.LString(kw))
+		return 1
+	}))
+	mobTbl.RawSetString("set_keyword", L.NewFunction(func(L *glua.LState) int {
+		b := rt.host.Bestiary()
+		if b == nil {
+			L.Push(glua.LNil)
+			return 1
+		}
+		m, ok := b.SetKeyword(L.CheckString(1), L.CheckString(2))
+		if !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		L.Push(mobToLua(L, m))
+		return 1
+	}))
+	mobTbl.RawSetString("tag", L.NewFunction(func(L *glua.LState) int {
+		b := rt.host.Bestiary()
+		if b == nil {
+			L.Push(glua.LNil)
+			return 1
+		}
+		m, ok := b.Observe(bestiary.Observation{
+			Name: L.CheckString(1),
+			Tags: []string{L.CheckString(2)},
+		})
+		if !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		L.Push(mobToLua(L, m))
+		return 1
+	}))
+	mobTbl.RawSetString("untag", L.NewFunction(func(L *glua.LState) int {
+		b := rt.host.Bestiary()
+		if b == nil {
+			L.Push(glua.LNil)
+			return 1
+		}
+		m, ok := b.Observe(bestiary.Observation{
+			Name:       L.CheckString(1),
+			RemoveTags: []string{L.CheckString(2)},
+		})
+		if !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		L.Push(mobToLua(L, m))
+		return 1
+	}))
+	mobTbl.RawSetString("observe", L.NewFunction(func(L *glua.LState) int {
+		b := rt.host.Bestiary()
+		if b == nil {
+			L.Push(glua.LNil)
+			return 1
+		}
+		obs := bestiary.Observation{
+			Name: L.CheckString(1),
+		}
+		if opts, ok := L.Get(2).(*glua.LTable); ok {
+			if kv := opts.RawGetString("key"); kv != glua.LNil {
+				obs.Key = kv.String()
+			}
+			if rv := opts.RawGetString("room"); rv != glua.LNil {
+				if rb, ok := rv.(glua.LBool); ok {
+					if bool(rb) {
+						obs.RoomVnum = rt.host.CurrentRoomContext()
+					}
+				} else {
+					obs.RoomVnum = rv.String()
+				}
+			}
+			if av := opts.RawGetString("area"); av != glua.LNil {
+				obs.AreaName = av.String()
+			} else if obs.RoomVnum != "" {
+				obs.AreaName = currentAreaName()
+			}
+			if pkw := opts.RawGetString("keyword"); pkw != glua.LNil {
+				obs.PrimaryKW = pkw.String()
+			}
+			obs.Keywords = append(obs.Keywords, luaStringList(opts.RawGetString("keywords"))...)
+			obs.Tags = append(obs.Tags, luaStringList(opts.RawGetString("tag"))...)
+			obs.Tags = append(obs.Tags, luaStringList(opts.RawGetString("tags"))...)
+			obs.RemoveTags = append(obs.RemoveTags, luaStringList(opts.RawGetString("remove_tags"))...)
+			if kv := opts.RawGetString("kill"); kv != glua.LNil {
+				if kb, ok := kv.(glua.LBool); ok && bool(kb) {
+					obs.KillDelta = 1
+				} else if kn, ok := kv.(glua.LNumber); ok {
+					obs.KillDelta = int64(kn)
+				}
+			}
+			if dv := opts.RawGetString("death"); dv != glua.LNil {
+				if db, ok := dv.(glua.LBool); ok && bool(db) {
+					obs.DeathDelta = 1
+				} else if dn, ok := dv.(glua.LNumber); ok {
+					obs.DeathDelta = int64(dn)
+				}
+			}
+			if sv := opts.RawGetString("seen"); sv != glua.LNil {
+				if sn, ok := sv.(glua.LNumber); ok {
+					obs.SeenDelta = int64(sn)
+				}
+			}
+			if nv := opts.RawGetString("notes"); nv != glua.LNil {
+				s := nv.String()
+				obs.Notes = &s
+			}
+			if mv, ok := opts.RawGetString("meta").(*glua.LTable); ok {
+				if goMap, ok := LuaToGo(mv).(map[string]any); ok {
+					obs.Metadata = goMap
+				}
+			}
+			if rmv, ok := opts.RawGetString("room_meta").(*glua.LTable); ok {
+				if goMap, ok := LuaToGo(rmv).(map[string]any); ok {
+					obs.RoomMeta = goMap
+				}
+			}
+		}
+		m, ok := b.Observe(obs)
+		if !ok {
+			L.Push(glua.LNil)
+			return 1
+		}
+		L.Push(mobToLua(L, m))
+		return 1
+	}))
+	mobTbl.RawSetString("in_room", L.NewFunction(func(L *glua.LState) int {
+		b := rt.host.Bestiary()
+		out := L.NewTable()
+		if b == nil {
+			L.Push(out)
+			return 1
+		}
+		vnum := L.OptString(1, rt.host.CurrentRoomContext())
+		for i, m := range b.InRoom(vnum) {
+			out.RawSetInt(i+1, mobToLua(L, m))
+		}
+		L.Push(out)
+		return 1
+	}))
+	mobTbl.RawSetString("in_area", L.NewFunction(func(L *glua.LState) int {
+		b := rt.host.Bestiary()
+		out := L.NewTable()
+		if b == nil {
+			L.Push(out)
+			return 1
+		}
+		area := L.OptString(1, currentAreaName())
+		limit := L.OptInt(2, 50)
+		for i, m := range b.InArea(area, limit) {
+			out.RawSetInt(i+1, mobToLua(L, m))
+		}
+		L.Push(out)
+		return 1
+	}))
+	mobTbl.RawSetString("search", L.NewFunction(func(L *glua.LState) int {
+		b := rt.host.Bestiary()
+		out := L.NewTable()
+		if b == nil {
+			L.Push(out)
+			return 1
+		}
+		query := L.OptString(1, "")
+		tag := ""
+		limit := 30
+		switch opt := L.Get(2).(type) {
+		case glua.LNumber:
+			limit = int(opt)
+		case glua.LString:
+			tag = string(opt)
+		case *glua.LTable:
+			if tv := opt.RawGetString("tag"); tv != glua.LNil {
+				tag = tv.String()
+			}
+			if lv, ok := opt.RawGetString("limit").(glua.LNumber); ok {
+				limit = int(lv)
+			}
+		}
+		for i, m := range b.Search(query, tag, limit) {
+			out.RawSetInt(i+1, mobToLua(L, m))
+		}
+		L.Push(out)
+		return 1
+	}))
+	mobTbl.RawSetString("delete", L.NewFunction(func(L *glua.LState) int {
+		b := rt.host.Bestiary()
+		if b == nil {
+			L.Push(glua.LBool(false))
+			return 1
+		}
+		L.Push(glua.LBool(b.Delete(L.CheckString(1))))
+		return 1
+	}))
+	L.SetGlobal("mob", mobTbl)
 
 	// ui.* — custom sidebar panels rendered in both standalone and daemon/attach TUIs.
 	uiTbl := L.NewTable()

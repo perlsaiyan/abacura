@@ -10,6 +10,7 @@ import (
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/bestiary"
 )
 
 type fakeHost struct {
@@ -20,6 +21,7 @@ type fakeHost struct {
 	tickers  *automation.TickerManager
 	queue    *automation.TaskQueue
 	world    *atlas.World
+	bestiary *bestiary.Registry
 	sent     []string
 	outputs  []string
 	kv       map[string]string
@@ -36,6 +38,7 @@ func newFakeHost() *fakeHost {
 		commands: automation.NewCommandRegistry(),
 		tickers:  automation.NewTickerManager(),
 		world:    w,
+		bestiary: bestiary.NewRegistry("test", nil),
 		kv:       make(map[string]string),
 	}
 	f.queue = automation.NewTaskQueue(func(cmd, tag string) {
@@ -108,7 +111,8 @@ func (f *fakeHost) SetScopedKV(scope, key, val string) error {
 	f.kv[scope+":"+key] = val
 	return nil
 }
-func (f *fakeHost) World() *atlas.World        { return f.world }
+func (f *fakeHost) World() *atlas.World          { return f.world }
+func (f *fakeHost) Bestiary() *bestiary.Registry { return f.bestiary }
 func (f *fakeHost) CurrentRoomContext() string { return "100" }
 func (f *fakeHost) CharName() string           { return "Krug" }
 func (f *fakeHost) CharLevel() int             { return 50 }
@@ -417,5 +421,48 @@ func TestLuaSymlinkHotReloadIncludingUnderscoreScript(t *testing.T) {
 	got, err := rt.Eval(`return tostring(_G.ver)`)
 	if err != nil || got != "2" {
 		t.Fatalf("expected hot-reloaded _G.ver == 2, got %q (err=%v)", got, err)
+	}
+}
+
+func TestLuaMobRegistryAPI(t *testing.T) {
+	host := newFakeHost()
+	rt := NewRuntime(host)
+	defer rt.Close()
+
+	_, err := rt.Eval(`
+		mob.observe("A wall of flames", {
+			room = "13042",
+			area = "High Tower of Sorcery",
+			keyword = "elemental",
+			tags = { "blocker", "aggro" },
+			kill = true,
+			meta = { align = "neutral", harvest = { mat = "ash" } },
+			room_meta = { blocks_dir = "e" },
+		})
+		mob.observe("wall of flames", {
+			room = "13042",
+			kill = 2,
+			remove_tags = { "aggro" },
+			meta = { avg_xp = 42000, harvest = { qual = "good" } },
+		})
+	`)
+	if err != nil {
+		t.Fatalf("Eval mob.observe failed: %v", err)
+	}
+
+	if got, err := rt.Eval(`return mob.keyword("the wall of flames")`); err != nil || got != "elemental" {
+		t.Fatalf("mob.keyword = (%q, %v), want 'elemental'", got, err)
+	}
+	if got, err := rt.Eval(`
+		local m = mob.get("a wall of flames")
+		return tostring(m.kills) .. "|" .. tostring(m.meta.avg_xp) .. "|" .. m.meta.harvest.mat .. "|" .. m.meta.harvest.qual .. "|" .. m.rooms["13042"].meta.blocks_dir
+	`); err != nil || got != "3|42000|ash|good|e" {
+		t.Fatalf("mob.get mismatch = (%q, %v), want '3|42000|ash|good|e'", got, err)
+	}
+	if got, err := rt.Eval(`return tostring(#mob.in_room("13042")) .. "|" .. tostring(#mob.in_area("High Tower")) .. "|" .. tostring(#mob.search("", { tag = "blocker" }))`); err != nil || got != "1|1|1" {
+		t.Fatalf("mob queries = (%q, %v), want '1|1|1'", got, err)
+	}
+	if got, err := rt.Eval(`mob.set_keyword("The spirit paladin", "paladin"); return mob.keyword("spirit paladin") .. "|" .. tostring(mob.count())`); err != nil || got != "paladin|2" {
+		t.Fatalf("mob.set_keyword = (%q, %v), want 'paladin|2'", got, err)
 	}
 }

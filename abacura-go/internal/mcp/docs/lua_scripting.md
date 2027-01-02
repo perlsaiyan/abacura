@@ -188,6 +188,40 @@ atlas.set_exit(fromVnum, dir, toVnum, door, cmds) -- persist/update exit (door a
 atlas.delete_exit(fromVnum, dir)           -- prune stale/blocked exit
 ```
 
+### Shared Mob Registry / Bestiary (`mob.*`)
+MUD-scoped, SQLite-backed (`mobs` + `mob_rooms`) with minimal universal columns and an open recursively-merged `meta` table so any MUD's Lua scripts can persist MUD-specific mob traits:
+```lua
+mob.count()                        -- total registered mobs for this MUD
+local m = mob.get("a wall of flames")
+-- m = { key, name, mud, keyword, keywords = {...}, tags = {...},
+--       kills, deaths_to, notes, first_seen, last_seen,
+--       meta = { ... }, rooms = { ["13042"] = { vnum, area, seen, last_seen, meta = {...} } } }
+
+local kw = mob.keyword("a wall of flames") -- primary targeting keyword (e.g. "elemental") or nil
+mob.set_keyword("a wall of flames", "elemental") -- promote primary targeting keyword
+mob.tag("a wall of flames", "blocker")     -- add tag
+mob.untag("a wall of flames", "aggro")     -- remove tag
+
+mob.observe("a wall of flames", {
+  room = true,                             -- true = current room vnum, or pass explicit vnum string
+  area = room.area(),                      -- optional (auto-filled when room is set)
+  keyword = "elemental",                   -- optional primary targeting keyword
+  keywords = { "fire", "elemental" },      -- optional additional keywords
+  tags = { "blocker" },                    -- optional tags (string or array)
+  remove_tags = { "aggro" },               -- optional tags to remove
+  kill = true,                             -- true (+1) or numeric delta
+  death = false,                           -- true (+1) or numeric delta
+  notes = "Fire elemental blocking exit",  -- optional notes
+  meta = { align = "neutral", harvest = { mat = "bone", best_qual = "divine" } },
+  room_meta = { blocks_dir = "e" },        -- merged into that room's sighting metadata
+})
+
+mob.in_room()                              -- mobs seen in current room (or pass vnum)
+mob.in_area("Evermore Castle", 50)         -- mobs seen in area (default: current area)
+mob.search("paladin", { tag = "blocker", limit = 20 }) -- search name/kw/tags/area/notes
+mob.delete("a wall of flames")             -- remove mob entry
+```
+
 ### Custom TUI Sidebar Panels (`ui.*`)
 Renders in both standalone TUI and remote `daemon`/`attach` clients (supports ANSI 24-bit color codes):
 ```lua

@@ -45,6 +45,8 @@ Agents can read the built-in guides via **either** MCP Resources or the `get_gui
 | `get_items` | `{"session": "<name>", "location": "worn"}` | Merged GMCP `Char.Items` for a location (`worn`, `inv`, etc.), including condition/durability |
 | `get_perf` | `{"session": "<name>", "reset": false}` | Client vs MUD latency (Idle/Queued RTT, MUD queue depth, Lua trigger/ticker/lock timings) |
 | `find_path` | `{"session": "<name>", "destination": "<vnum\|bookmark>"}` | Shortest Atlas path & command list from current room to destination |
+| `search_mobs` | `{"session": "<name>", "query": "<q>", "tag": "blocker", "area": "<area>", "room": "<vnum>"}` | Search the persistent MUD-scoped mob registry (bestiary) |
+| `get_mob` | `{"session": "<name>", "name": "<mob name>"}` | Full bestiary record (keywords, tags, kills/deaths, sighted rooms, custom MUD metadata) |
 | `send_command` | `{"session": "<name>", "command": "<cmd>"}` | Send a MUD or `#client` command (subject to autonomy policy, rate limit, and denylist) |
 | `queue_command` | `{"session": "<name>", "command": "<cmd>", "queue": "nco"}` | Enqueue a prioritized task (`priority`, `heal`, `combat`, `move`, `nco`, `any`) |
 

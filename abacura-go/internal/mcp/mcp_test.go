@@ -11,6 +11,7 @@ import (
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/ai"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/bestiary"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/perf"
@@ -31,6 +32,7 @@ func (stubBridge) PerfSnapshot(session string) perf.PerfSnapshot                
 func (stubBridge) ResetPerf(session string)                                          {}
 func (stubBridge) SearchLogs(ctx context.Context, s, q string, l int) ([]string, error) { return nil, nil }
 func (stubBridge) WorldForSession(name string) *atlas.World                          { return atlas.NewWorld("kallisti", nil) }
+func (stubBridge) BestiaryForSession(name string) *bestiary.Registry                 { return bestiary.NewRegistry("kallisti", nil) }
 func (stubBridge) ExecuteCommand(session, cmd string) error                          { return nil }
 func (stubBridge) QueueCommand(session, q, cmd string) (uint64, error)               { return 1, nil }
 func (stubBridge) FlushAITasks(session string) int                                   { return 0 }

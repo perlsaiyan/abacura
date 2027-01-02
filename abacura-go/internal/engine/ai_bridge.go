@@ -9,6 +9,7 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/ai"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/bestiary"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/perf"
@@ -124,6 +125,13 @@ func (b *managerAIBridge) SearchLogs(ctx context.Context, session, query string,
 func (b *managerAIBridge) WorldForSession(name string) *atlas.World {
 	if s, ok := b.mgr.Session(name); ok {
 		return s.World()
+	}
+	return nil
+}
+
+func (b *managerAIBridge) BestiaryForSession(name string) *bestiary.Registry {
+	if s, ok := b.mgr.Session(name); ok {
+		return s.Bestiary()
 	}
 	return nil
 }

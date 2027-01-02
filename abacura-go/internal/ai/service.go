@@ -13,6 +13,7 @@ import (
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/bestiary"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/lua"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/perf"
@@ -33,6 +34,7 @@ type EngineBridge interface {
 	ResetPerf(session string)
 	SearchLogs(ctx context.Context, session, query string, limit int) ([]string, error)
 	WorldForSession(name string) *atlas.World
+	BestiaryForSession(name string) *bestiary.Registry
 	ExecuteCommand(session, cmd string) error
 	QueueCommand(session, queueName, cmd string) (uint64, error)
 	FlushAITasks(session string) int
@@ -222,6 +224,33 @@ func (s *Service) StandardTools() []ToolDef {
 				},
 			},
 		},
+		{
+			Name:        "search_mobs",
+			Description: "Search the persistent MUD-scoped mob registry (bestiary) by name/keyword query, tag, area, or room vnum.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session": map[string]any{"type": "string", "description": "Session name"},
+					"query":   map[string]any{"type": "string", "description": "Substring matching mob name, keyword, tag, area, or notes"},
+					"tag":     map[string]any{"type": "string", "description": "Filter by exact tag (e.g. 'blocker', 'boss', 'aggro')"},
+					"area":    map[string]any{"type": "string", "description": "Filter mobs observed in this area"},
+					"room":    map[string]any{"type": "string", "description": "Filter mobs observed in this room vnum"},
+					"limit":   map[string]any{"type": "integer", "description": "Max results (default 30, max 100)"},
+				},
+			},
+		},
+		{
+			Name:        "get_mob",
+			Description: "Fetch full bestiary details for a single mob (keywords, tags, kills/deaths, sighted rooms, notes, and custom MUD metadata).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session": map[string]any{"type": "string", "description": "Session name"},
+					"name":    map[string]any{"type": "string", "description": "Mob name or normalized key"},
+				},
+				"required": []string{"name"},
+			},
+		},
 	}
 }
 
@@ -294,6 +323,52 @@ func (s *Service) ExecuteTool(ctx context.Context, defaultSession, actor, name s
 			s.Bridge.ResetPerf(ses)
 		}
 		b, _ := json.Marshal(snap)
+		return string(b)
+
+	case "search_mobs":
+		reg := s.Bridge.BestiaryForSession(ses)
+		if reg == nil {
+			return "error: mob registry unavailable"
+		}
+		limit := 30
+		if lv, ok := args["limit"].(float64); ok && lv > 0 {
+			limit = min(100, int(lv))
+		}
+		roomVnum, _ := args["room"].(string)
+		area, _ := args["area"].(string)
+		query, _ := args["query"].(string)
+		tag, _ := args["tag"].(string)
+		var mobs []bestiary.Mob
+		switch {
+		case strings.TrimSpace(roomVnum) != "":
+			mobs = reg.InRoom(roomVnum)
+			if len(mobs) > limit {
+				mobs = mobs[:limit]
+			}
+		case strings.TrimSpace(area) != "":
+			mobs = reg.InArea(area, limit)
+		default:
+			mobs = reg.Search(query, tag, limit)
+		}
+		b, _ := json.Marshal(map[string]any{
+			"mud":   reg.MUD(),
+			"total": reg.Count(),
+			"count": len(mobs),
+			"mobs":  mobs,
+		})
+		return string(b)
+
+	case "get_mob":
+		reg := s.Bridge.BestiaryForSession(ses)
+		if reg == nil {
+			return "error: mob registry unavailable"
+		}
+		mobName, _ := args["name"].(string)
+		m, ok := reg.Get(mobName)
+		if !ok {
+			return fmt.Sprintf("error: mob %q not found in %s registry", mobName, reg.MUD())
+		}
+		b, _ := json.Marshal(m)
 		return string(b)
 
 	case "get_session_state":

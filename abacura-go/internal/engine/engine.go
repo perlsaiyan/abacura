@@ -15,6 +15,7 @@ import (
 	"github.com/perlsaiyan/abacura/abacura-go/internal/ai"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/automation"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/bestiary"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/lua"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
@@ -123,6 +124,9 @@ type Session struct {
 	lastSendAt   time.Time
 	mapStyle     atlas.MapStyle
 	world        *atlas.World
+	bestiary     *bestiary.Registry
+	lastObsMob   string
+	lastObsRoom  string
 	client       *telnet.Client
 	connCancel   context.CancelFunc
 	fileLogger   *storage.RotatingFileLogger
@@ -153,7 +157,8 @@ type Manager struct {
 
 	mu          sync.RWMutex
 	sessions    map[string]*Session
-	worlds      map[string]*atlas.World // ONE shared World per MUD across all sessions!
+	worlds      map[string]*atlas.World       // ONE shared World per MUD across all sessions!
+	bestiaries  map[string]*bestiary.Registry // ONE shared Mob Registry per MUD across all sessions!
 	order       []string
 	activeName  string
 	uiSink      func(UIEvent)
@@ -173,6 +178,7 @@ func NewManager(cfg *config.Config, store *storage.Store, uiSink func(UIEvent)) 
 		Perf:       perf.NewCollector(),
 		sessions:   make(map[string]*Session),
 		worlds:     make(map[string]*atlas.World),
+		bestiaries: make(map[string]*bestiary.Registry),
 		uiSink:     uiSink,
 		termWidth:  120,
 		termHeight: 40,
@@ -259,6 +265,29 @@ func (m *Manager) WorldFor(mudName string) *atlas.World {
 	return w
 }
 
+// BestiaryFor returns (or lazily initializes & loads) the shared in-memory Mob Registry for mudName.
+func (m *Manager) BestiaryFor(mudName string) *bestiary.Registry {
+	if mudName == "" {
+		mudName = "generic"
+	}
+	m.mu.Lock()
+	if reg, ok := m.bestiaries[mudName]; ok {
+		m.mu.Unlock()
+		return reg
+	}
+	db := m.storeDB()
+	reg := bestiary.NewRegistry(mudName, db)
+	m.bestiaries[mudName] = reg
+	m.mu.Unlock()
+
+	if db != nil {
+		go func() {
+			_, _ = reg.LoadFromDB()
+		}()
+	}
+	return reg
+}
+
 func (m *Manager) storeDB() *sql.DB {
 	if m.Store == nil {
 		return nil
@@ -305,10 +334,11 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 		cancel:     scancel,
 	}
 
-	// Bind shared World for this MUD (unlock briefly to avoid recursive lock).
+	// Bind shared World & Mob Registry for this MUD (unlock briefly to avoid recursive lock).
 	m.mu.Unlock()
 	w := m.WorldFor(sc.MUD)
 	s.world = w
+	s.bestiary = m.BestiaryFor(sc.MUD)
 	if wc, ok := s.Adapter.(mud.WorldConfigurer); ok {
 		wc.ConfigureWorld(w)
 	}
@@ -346,6 +376,9 @@ func (m *Manager) CreateSession(name string, sc config.SessionConfig) *Session {
 			if msg.Package == "Char.Combat" || msg.Package == "Char.Status" {
 				if msg.Package == "Char.Status" && s.Perf != nil {
 					s.Perf.RecordMudQueue(s.serverQueueDepth())
+				}
+				if msg.Package == "Char.Combat" && s.bestiary != nil {
+					s.observeGMCPCombat()
 				}
 				s.Queue.Notify()
 			}
@@ -1387,6 +1420,47 @@ func (s *Session) World() *atlas.World {
 	return s.world
 }
 
+// Bestiary returns the shared MUD-scoped mob registry for this session's MUD.
+func (s *Session) Bestiary() *bestiary.Registry {
+	return s.bestiary
+}
+
+// observeGMCPCombat passively records generic combat opponent sightings into the shared
+// mob registry (debounced per opponent+room so combat rounds never spam SQLite).
+func (s *Session) observeGMCPCombat() {
+	if s.bestiary == nil {
+		return
+	}
+	v := s.Vitals()
+	opp := strings.TrimSpace(v.Opponent)
+	if !v.InCombat || opp == "" {
+		s.mu.Lock()
+		s.lastObsMob = ""
+		s.mu.Unlock()
+		return
+	}
+	key := bestiary.NormalizeKey(opp)
+	if key == "" {
+		return
+	}
+	vnum := strings.TrimSpace(v.RoomVnum)
+	s.mu.Lock()
+	dup := (s.lastObsMob == key && s.lastObsRoom == vnum)
+	if !dup {
+		s.lastObsMob = key
+		s.lastObsRoom = vnum
+	}
+	s.mu.Unlock()
+	if dup {
+		return
+	}
+	s.bestiary.Observe(bestiary.Observation{
+		Name:     opp,
+		RoomVnum: vnum,
+		AreaName: v.AreaName,
+	})
+}
+
 // SessionConfig returns a copy of this session's configuration (used by auto-login adapters).
 func (s *Session) SessionConfig() config.SessionConfig {
 	return s.Config
@@ -2270,6 +2344,202 @@ func (s *Session) registerBuiltinCommands() {
 				}
 				s.OutputClient(fmt.Sprintf("# [update] Updated %s to %s! Restart Abacura to launch the new version.", exePath, info.TagName))
 			}()
+			return nil
+		},
+	})
+
+	s.Commands.Register(&automation.Command{
+		Name:        "mob",
+		Description: "Inspect or update the persistent mob registry: #mob [stats|<name>|room [vnum]|area [name]|search <q>|tag <t>|kw <name>=<kw>|addtag <name>=<t>|deltag <name>=<t>|note <name>=<txt>|del <name>]",
+		Handler: func(args string) error {
+			reg := s.bestiary
+			if reg == nil {
+				return fmt.Errorf("mob registry unavailable")
+			}
+			raw := strings.TrimSpace(args)
+			if raw == "" || strings.EqualFold(raw, "stats") {
+				total, sightings, tags := reg.Stats()
+				var tagParts []string
+				for t, c := range tags {
+					tagParts = append(tagParts, fmt.Sprintf("%s:%d", t, c))
+				}
+				sort.Strings(tagParts)
+				tagStr := "none"
+				if len(tagParts) > 0 {
+					tagStr = strings.Join(tagParts, ", ")
+				}
+				s.OutputClient(fmt.Sprintf("# [mob] Registry (%s): %d mob(s), %d room sighting(s) | Tags: %s", reg.MUD(), total, sightings, tagStr))
+				return nil
+			}
+			sub, rest, _ := strings.Cut(raw, " ")
+			lsub := strings.ToLower(strings.TrimSpace(sub))
+			rest = strings.TrimSpace(rest)
+
+			formatMobList := func(header string, list []bestiary.Mob) {
+				if len(list) == 0 {
+					s.OutputClient("# [mob] " + header + ": (none)")
+					return
+				}
+				var sb strings.Builder
+				fmt.Fprintf(&sb, "# [mob] %s (%d):", header, len(list))
+				for _, m := range list {
+					kw := ""
+					if len(m.Keywords) > 0 {
+						kw = " kw=" + strings.Join(m.Keywords, ",")
+					}
+					tg := ""
+					if len(m.Tags) > 0 {
+						tg = " [" + strings.Join(m.Tags, ",") + "]"
+					}
+					fmt.Fprintf(&sb, "\n  - %s%s%s (kills:%d rooms:%d)", m.Name, kw, tg, m.Kills, len(m.Rooms))
+				}
+				s.OutputClient(sb.String())
+			}
+
+			splitAssign := func(s string) (string, string, bool) {
+				if left, right, ok := strings.Cut(s, "="); ok {
+					return strings.TrimSpace(left), strings.TrimSpace(right), true
+				}
+				fields := strings.Fields(s)
+				if len(fields) >= 2 {
+					return strings.Join(fields[:len(fields)-1], " "), fields[len(fields)-1], true
+				}
+				return "", "", false
+			}
+
+			switch lsub {
+			case "room":
+				vnum := rest
+				if vnum == "" {
+					vnum = s.CurrentRoomContext()
+				}
+				formatMobList("Room ["+vnum+"]", reg.InRoom(vnum))
+				return nil
+			case "area":
+				area := rest
+				if area == "" {
+					area = s.Vitals().AreaName
+				}
+				formatMobList("Area '"+area+"'", reg.InArea(area, 40))
+				return nil
+			case "search":
+				formatMobList("Search '"+rest+"'", reg.Search(rest, "", 30))
+				return nil
+			case "tag":
+				formatMobList("Tag '"+rest+"'", reg.Search("", rest, 40))
+				return nil
+			case "kw", "keyword":
+				name, kw, ok := splitAssign(rest)
+				if !ok || name == "" || kw == "" {
+					return fmt.Errorf("usage: #mob kw <mob name> = <keyword>")
+				}
+				m, ok := reg.SetKeyword(name, kw)
+				if !ok {
+					return fmt.Errorf("failed to set keyword for %q", name)
+				}
+				s.OutputClient(fmt.Sprintf("# [mob] %s -> primary keyword set to %q (all: %s).", m.Name, kw, strings.Join(m.Keywords, ", ")))
+				return nil
+			case "addtag":
+				name, tg, ok := splitAssign(rest)
+				if !ok || name == "" || tg == "" {
+					return fmt.Errorf("usage: #mob addtag <mob name> = <tag>")
+				}
+				m, ok := reg.Observe(bestiary.Observation{Name: name, Tags: []string{tg}})
+				if !ok {
+					return fmt.Errorf("failed to tag %q", name)
+				}
+				s.OutputClient(fmt.Sprintf("# [mob] %s tags: [%s]", m.Name, strings.Join(m.Tags, ", ")))
+				return nil
+			case "deltag", "untag":
+				name, tg, ok := splitAssign(rest)
+				if !ok || name == "" || tg == "" {
+					return fmt.Errorf("usage: #mob deltag <mob name> = <tag>")
+				}
+				m, ok := reg.Observe(bestiary.Observation{Name: name, RemoveTags: []string{tg}})
+				if !ok {
+					return fmt.Errorf("failed to untag %q", name)
+				}
+				s.OutputClient(fmt.Sprintf("# [mob] %s tags: [%s]", m.Name, strings.Join(m.Tags, ", ")))
+				return nil
+			case "note", "notes":
+				name, txt, ok := strings.Cut(rest, "=")
+				if !ok || strings.TrimSpace(name) == "" {
+					return fmt.Errorf("usage: #mob note <mob name> = <notes>")
+				}
+				noteStr := strings.TrimSpace(txt)
+				m, ok := reg.Observe(bestiary.Observation{Name: strings.TrimSpace(name), Notes: &noteStr})
+				if !ok {
+					return fmt.Errorf("failed to set note for %q", name)
+				}
+				s.OutputClient(fmt.Sprintf("# [mob] %s note updated.", m.Name))
+				return nil
+			case "del", "delete":
+				if rest == "" {
+					return fmt.Errorf("usage: #mob del <mob name>")
+				}
+				if reg.Delete(rest) {
+					s.OutputClient(fmt.Sprintf("# [mob] Deleted %q from %s registry.", rest, reg.MUD()))
+				} else {
+					s.OutputClient(fmt.Sprintf("# [mob] %q not found.", rest))
+				}
+				return nil
+			}
+
+			// Default: lookup single mob card (exact match first, else search fallback).
+			m, ok := reg.Get(raw)
+			if !ok {
+				matches := reg.Search(raw, "", 15)
+				if len(matches) == 1 {
+					m = matches[0]
+					ok = true
+				} else {
+					formatMobList("Search '"+raw+"'", matches)
+					return nil
+				}
+			}
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "# [mob] %s (key: %s | mud: %s)", m.Name, m.Key, m.MUD)
+			if len(m.Keywords) > 0 {
+				fmt.Fprintf(&sb, "\n  Keywords : %s", strings.Join(m.Keywords, ", "))
+			}
+			if len(m.Tags) > 0 {
+				fmt.Fprintf(&sb, "\n  Tags     : %s", strings.Join(m.Tags, ", "))
+			}
+			fmt.Fprintf(&sb, "\n  Record   : kills=%d, deaths_to=%d, rooms=%d", m.Kills, m.DeathsTo, len(m.Rooms))
+			if m.Notes != "" {
+				fmt.Fprintf(&sb, "\n  Notes    : %s", m.Notes)
+			}
+			if len(m.Rooms) > 0 {
+				var rlist []bestiary.RoomSighting
+				for _, rs := range m.Rooms {
+					rlist = append(rlist, rs)
+				}
+				sort.Slice(rlist, func(i, j int) bool { return rlist[i].SeenCount > rlist[j].SeenCount })
+				if len(rlist) > 8 {
+					rlist = rlist[:8]
+				}
+				var rparts []string
+				for _, rs := range rlist {
+					lbl := fmt.Sprintf("[%s]", rs.RoomVnum)
+					if rs.AreaName != "" {
+						lbl += " " + rs.AreaName
+					}
+					if len(rs.Metadata) > 0 {
+						if b, err := json.Marshal(rs.Metadata); err == nil {
+							lbl += " " + string(b)
+						}
+					}
+					lbl += fmt.Sprintf(" x%d", rs.SeenCount)
+					rparts = append(rparts, lbl)
+				}
+				fmt.Fprintf(&sb, "\n  Rooms    : %s", strings.Join(rparts, "; "))
+			}
+			if len(m.Metadata) > 0 {
+				if b, err := json.Marshal(m.Metadata); err == nil {
+					fmt.Fprintf(&sb, "\n  Meta     : %s", string(b))
+				}
+			}
+			s.OutputClient(sb.String())
 			return nil
 		},
 	})

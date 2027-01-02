@@ -166,6 +166,34 @@ func initSchema(db *sql.DB) error {
 			PRIMARY KEY (character, area, day)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_zone_telemetry_char ON zone_telemetry(character, updated_ns DESC);`,
+		`CREATE TABLE IF NOT EXISTS mobs (
+			mud           TEXT NOT NULL DEFAULT 'kallisti',
+			mob_key       TEXT NOT NULL,
+			name          TEXT NOT NULL DEFAULT '',
+			keywords_json TEXT NOT NULL DEFAULT '[]',
+			tags_json     TEXT NOT NULL DEFAULT '[]',
+			kills         INTEGER NOT NULL DEFAULT 0,
+			deaths_to     INTEGER NOT NULL DEFAULT 0,
+			notes         TEXT NOT NULL DEFAULT '',
+			metadata_json TEXT NOT NULL DEFAULT '{}',
+			first_seen    INTEGER NOT NULL DEFAULT 0,
+			last_seen     INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (mud, mob_key)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_mobs_last_seen ON mobs(mud, last_seen DESC);`,
+		`CREATE TABLE IF NOT EXISTS mob_rooms (
+			mud           TEXT NOT NULL DEFAULT 'kallisti',
+			mob_key       TEXT NOT NULL,
+			room_vnum     TEXT NOT NULL,
+			area_name     TEXT NOT NULL DEFAULT '',
+			seen_count    INTEGER NOT NULL DEFAULT 0,
+			last_seen     INTEGER NOT NULL DEFAULT 0,
+			metadata_json TEXT NOT NULL DEFAULT '{}',
+			PRIMARY KEY (mud, mob_key, room_vnum),
+			FOREIGN KEY (mud, mob_key) REFERENCES mobs(mud, mob_key) ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_mob_rooms_room ON mob_rooms(mud, room_vnum);`,
+		`CREATE INDEX IF NOT EXISTS idx_mob_rooms_area ON mob_rooms(mud, area_name);`,
 	}
 
 	for _, stmt := range stmts {

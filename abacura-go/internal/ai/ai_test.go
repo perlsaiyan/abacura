@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/perlsaiyan/abacura/abacura-go/internal/atlas"
+	"github.com/perlsaiyan/abacura/abacura-go/internal/bestiary"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/config"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/mud"
 	"github.com/perlsaiyan/abacura/abacura-go/internal/perf"
@@ -33,6 +34,7 @@ func (f *fakeBridge) PerfSnapshot(session string) perf.PerfSnapshot             
 func (f *fakeBridge) ResetPerf(session string)                                          {}
 func (f *fakeBridge) SearchLogs(ctx context.Context, s, q string, l int) ([]string, error) { return []string{"hit: " + q}, nil }
 func (f *fakeBridge) WorldForSession(name string) *atlas.World                          { return atlas.NewWorld("kallisti", nil) }
+func (f *fakeBridge) BestiaryForSession(name string) *bestiary.Registry                 { return bestiary.NewRegistry("kallisti", nil) }
 func (f *fakeBridge) ExecuteCommand(session, cmd string) error                          { f.sent = append(f.sent, cmd); return nil }
 func (f *fakeBridge) QueueCommand(session, q, cmd string) (uint64, error)               { f.sent = append(f.sent, q+":"+cmd); return 1, nil }
 func (f *fakeBridge) FlushAITasks(session string) int                                   { f.flushed++; return 1 }
